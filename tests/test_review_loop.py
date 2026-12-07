@@ -1,0 +1,314 @@
+import copy
+import importlib.util
+import json
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from unittest.mock import patch
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location('review_loop', ROOT / 'skills/bumi-real-robot-datasets/scripts/review_loop.py')
+loop = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(loop)
+
+
+def bundle(n=45):
+    scenarios = ['知识与学习', '闲聊与陪伴', '玩乐与互动', '个性化记忆', '行动与办事']
+    rows = []
+    for i in range(n):
+        rows.append({'Session': str(i+1), 'Turn': 1, '一级场景': scenarios[min(i*5//n, 4)],
+                     '二级场景': '专项测试', '对话文本': f'这是第{i+1}个合成测试输入，请按本句要求回答。',
+                     '难易程度': '简单', 'ASR 必含词': ['合成测试'], '预期说话人': '测试用户甲',
+                     '客观考点': '', '主观考点': '1. 按本句要求回答。'})
+    return {'schema_version': 1, 'synthetic': True, 'rows': rows,
+            'requirements': {'target_rounds': n, 'scenarios': list(dict.fromkeys(r['一级场景'] for r in rows)),
+                             'sample_size': 20, 'seed': 7, 'short_term_window': 12,
+                             'history_isolation_plan': '合成测试方案：真实执行时必须核对模型输入并排除恢复历史。'},
+            'tool_catalog': {'source': 'synthetic-demo', 'version': 'demo-v1', 'tools': {}},
+            'memory_preload': [], 'assertions': {}}
+
+
+def semantic(b, rules=None):
+    result = loop.semantic_template(b, rules or [])
+    result.update(status='completed', reviewer='synthetic-tests', reviewed_ids=loop.row_ids(b))
+    return result
+
+
+class ReviewLoopTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.run = Path(self.tmp.name) / 'run'
+        self.data = bundle()
+
+    def start(self, data=None):
+        b = data or self.data
+        loop.init_run(self.run, b)
+        return loop.sample_run(self.run, semantic(b))
+
+    def feedback(self, batch, failing=None):
+        failing = set(failing or [])
+        ids = batch['new_ids'] + batch['regression_ids']
+        return {'batch_id': batch['id'], 'dataset_hash': batch['dataset_hash'], 'completed': True,
+                'reviewer': 'synthetic-human',
+                'entries': [{'id': identity, 'result': 'fail' if identity in failing else 'pass',
+                             'note': '本句存在同类逻辑问题' if identity in failing else ''} for identity in ids]}
+
+    def test_one_instruction_starts_twenty_and_explicit_pass_finishes(self):
+        batch = self.start()
+        self.assertEqual(len(batch['new_ids']), 20)
+        self.assertEqual(loop.status(self.run)['stage'], 'awaiting_review')
+        done = loop.submit_feedback(self.run, self.feedback(batch))
+        self.assertEqual(done['stage'], 'completed')
+        self.assertEqual(len(done['reviews']), 20)
+        self.assertTrue((self.run / 'final-report.md').exists())
+
+    def test_no_feedback_or_partial_feedback_cannot_finish(self):
+        batch = self.start()
+        self.assertEqual(loop.status(self.run)['stage'], 'awaiting_review')
+        answer = self.feedback(batch)
+        answer['entries'].pop()
+        with self.assertRaises(loop.LoopError):
+            loop.submit_feedback(self.run, answer)
+        answer = self.feedback(batch)
+        answer['completed'] = False
+        with self.assertRaises(loop.LoopError):
+            loop.submit_feedback(self.run, answer)
+
+    def test_semantic_full_scan_required_and_bound_to_content(self):
+        loop.init_run(self.run, self.data)
+        with self.assertRaises(loop.LoopError):
+            loop.sample_run(self.run, None)
+        stale = semantic(self.data)
+        changed = copy.deepcopy(self.data)
+        changed['rows'][0]['对话文本'] = '新的话术。'
+        self.assertTrue(loop.check_bundle(changed, stale)['blocking'])
+        partial = semantic(self.data)
+        partial['reviewed_ids'].pop()
+        self.assertTrue(loop.check_bundle(self.data, partial)['blocking'])
+
+    def test_feedback_drives_full_rescan_and_disjoint_new_sample(self):
+        first = self.start()
+        bad = first['new_ids'][0]
+        loop.submit_feedback(self.run, self.feedback(first, [bad]))
+        self.assertEqual(loop.status(self.run)['stage'], 'needs_revision')
+        revised = copy.deepcopy(self.data)
+        revised['rows'][int(bad.split('/')[0])-1]['对话文本'] += '修订。'
+        resolution = {'batch_id': first['id'], 'inspected_ids': loop.row_ids(revised),
+                      'rules': [{'description': '所有同类话术都必须独立成立', 'evidence': '人工指出的原句及反例'}],
+                      'summary': '已逐句排查并同步修复相关内容。'}
+        loop.revise_run(self.run, revised, resolution)
+        state = loop.status(self.run)
+        second = loop.sample_run(self.run, semantic(revised, state['batch_rules']))
+        self.assertFalse(set(first['new_ids']) & set(second['new_ids']))
+        self.assertEqual(len(second['new_ids']), 20)
+        self.assertIn(bad, second['regression_ids'])
+
+    def test_changed_previously_passed_context_is_invalidated(self):
+        data = bundle(30)
+        data['rows'][1]['Session'] = '1'
+        data['rows'][1]['Turn'] = 2
+        first = self.start(data)
+        bad = first['new_ids'][0]
+        loop.submit_feedback(self.run, self.feedback(first, [bad]))
+        revised = copy.deepcopy(data)
+        revised['rows'][0]['主观考点'] += '\n2. 检查修订后的条件。'
+        resolution = {'batch_id': first['id'], 'inspected_ids': loop.row_ids(revised),
+                      'rules': [{'description': '复查整例条件', 'evidence': '合成测试反馈'}], 'summary': '已全量复查。'}
+        loop.revise_run(self.run, revised, resolution)
+        st = loop.status(self.run)
+        second = loop.sample_run(self.run, semantic(revised, st['batch_rules']))
+        for identity in set(first['new_ids']) & {'1/1', '1/2'}:
+            self.assertIn(identity, second['regression_ids'])
+
+    def test_remaining_less_than_twenty_and_exhausted_pool(self):
+        data = bundle(3)
+        first = self.start(data)
+        self.assertEqual(len(first['new_ids']), 3)
+        bad = first['new_ids'][0]
+        loop.submit_feedback(self.run, self.feedback(first, [bad]))
+        revised = copy.deepcopy(data)
+        revised['rows'][0]['对话文本'] += '已修订。'
+        res = {'batch_id': first['id'], 'inspected_ids': loop.row_ids(revised),
+               'rules': [{'description': '全表同类检查', 'evidence': '原句'}], 'summary': '已修订。'}
+        loop.revise_run(self.run, revised, res)
+        second = loop.sample_run(self.run, semantic(revised, loop.status(self.run)['batch_rules']))
+        self.assertEqual(second['new_ids'], [])
+        self.assertIn(bad, second['regression_ids'])
+        self.assertEqual(loop.submit_feedback(self.run, self.feedback(second))['stage'], 'completed')
+
+    def test_stale_batch_and_silent_deletion_rejected(self):
+        first = self.start()
+        answer = self.feedback(first)
+        answer['dataset_hash'] = 'stale'
+        with self.assertRaises(loop.LoopError):loop.submit_feedback(self.run, answer)
+        loop.submit_feedback(self.run, self.feedback(first, first['new_ids'][:1]))
+        changed = copy.deepcopy(self.data);changed['rows'].pop()
+        with self.assertRaises(loop.LoopError):
+            loop.revise_run(self.run, changed, {'batch_id': first['id'], 'inspected_ids': loop.row_ids(changed),
+                                               'rules': [], 'summary': '删除错误行'})
+
+    def test_tool_contract_and_internal_entry_are_not_invented(self):
+        b = bundle(1)
+        b['assertions'] = {'1/1': {'tools': [{'name': 'ghost', 'arguments': {}}]}}
+        self.assertTrue(loop.check_bundle(b, semantic(b))['blocking'])
+        b['tool_catalog']['tools']['ghost'] = {'entry': 'internal', 'parameters': {'type': 'object'}}
+        self.assertTrue(loop.check_bundle(b, semantic(b))['blocking'])
+        b['tool_catalog']['tools']['ghost']['entry'] = 'voice'
+        self.assertFalse(loop.check_bundle(b, semantic(b))['blocking'])
+
+    def test_memory_scenario_sources_and_complete_gap(self):
+        b = bundle(14)
+        for r in b['rows']:r['Session']='1';r['Turn']=b['rows'].index(r)+1;r['一级场景']='个性化记忆'
+        b['requirements']['scenarios']=['个性化记忆']
+        b['assertions']={'1/1':{'memory':[{'kind':'long_write','fact':'demo-fact','owner':'测试用户甲'}]},
+                         '1/12':{'memory':[{'kind':'long_read','fact':'demo-fact','owner':'测试用户甲','source':'1/1'}]}}
+        self.assertTrue(loop.check_bundle(b, semantic(b))['blocking'])
+        b['assertions']['1/14']=b['assertions'].pop('1/12')
+        self.assertFalse(loop.check_bundle(b, semantic(b))['blocking'])
+        b['rows'][13]['一级场景']='知识与学习'
+        self.assertTrue(loop.check_bundle(b, semantic(b))['blocking'])
+
+    def test_duplicate_ids_or_missing_fields_do_not_crash(self):
+        b=bundle(2);b['rows'][1]['Session']='1'
+        self.assertTrue(loop.check_bundle(b, None)['blocking'])
+        del b['rows'][0]['对话文本']
+        self.assertTrue(loop.check_bundle(b, None)['blocking'])
+
+    def test_init_does_not_overwrite_evidence(self):
+        self.start()
+        with self.assertRaises(loop.LoopError):loop.init_run(self.run,self.data)
+
+    def test_dependency_closure_invalidates_whole_case_and_transitive_sources(self):
+        b = bundle(4)
+        b['rows'][2].update(Session='2', Turn=2, 一级场景=b['rows'][1]['一级场景'])
+        b['assertions'] = {'2/1': {'depends_on': ['1/1']}, '4/1': {'depends_on': ['2/2']}}
+        old = loop.fingerprints(b)
+        b['rows'][0]['对话文本'] += '条件已更新。'
+        new = loop.fingerprints(b)
+        for identity in ['1/1', '2/1', '2/2', '4/1']:
+            self.assertNotEqual(old[identity], new[identity], identity)
+
+    def test_missing_or_cyclic_dependencies_are_blocked(self):
+        for assertions in [{'1/1': {'depends_on': ['missing/1']}},
+                           {'1/1': {'depends_on': ['2/1']}, '2/1': {'depends_on': ['1/1']}}]:
+            b=bundle(2);b['assertions']=assertions
+            self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
+
+    def test_rule_upgrade_can_refresh_without_losing_prior_evidence(self):
+        first=self.start(bundle(3))
+        old=(self.run/'batches'/f"{first['id']}.json").read_bytes()
+        with patch.object(loop,'rules_hash',return_value='upgraded-rule-hash'):
+            with self.assertRaises(loop.LoopError):
+                loop.submit_feedback(self.run,self.feedback(first))
+            reopened=loop.refresh_run(self.run,'检查器升级，重新检查和核验。')
+            self.assertEqual(reopened['stage'],'checking')
+            self.assertEqual((self.run/'batches'/f"{first['id']}.json").read_bytes(),old)
+            second=loop.sample_run(self.run,semantic(bundle(3)))
+            self.assertEqual(second['new_ids'],[])
+            self.assertEqual(set(second['regression_ids']),set(first['new_ids']))
+            self.assertEqual(loop.submit_feedback(self.run,self.feedback(second))['stage'],'completed')
+
+    def test_short_term_specialty_cannot_read_evicted_source(self):
+        b=bundle(15)
+        for i,r in enumerate(b['rows']):r.update(Session='1',Turn=i+1,一级场景='个性化记忆')
+        b['requirements'].update(scenarios=['个性化记忆'],short_term_window=10)
+        b['assertions']={'1/1':{'memory':[{'kind':'short_write','fact':'demo','owner':'测试用户甲'}]},
+                         '1/15':{'memory':[{'kind':'short_read','fact':'demo','owner':'测试用户甲','source':'1/1'}]}}
+        self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
+
+    def test_malformed_inputs_report_issues_instead_of_crashing(self):
+        for change in [lambda b:b['requirements'].update(scenarios=[{}]),
+                       lambda b:b.update(assertions={'1/1':{'forbidden_tools':None}}),
+                       lambda b:b['rows'][0].update(一级场景={}),
+                       lambda b:b.update(assertions={'1/1':{'depends_on':[{}]}})]:
+            b=bundle(1);change(b)
+            self.assertTrue(loop.check_bundle(b,None)['blocking'])
+
+    def test_regression_page_contains_original_and_revised_context(self):
+        b=bundle(2);first=self.start(b);bad=first['new_ids'][0]
+        loop.submit_feedback(self.run,self.feedback(first,[bad]))
+        b['rows'][int(bad.split('/')[0])-1]['对话文本']='修改后用来回归的自然话术。'
+        b['rows'][int(bad.split('/')[0])-1]['ASR 必含词']=['回归']
+        res={'batch_id':first['id'],'inspected_ids':loop.row_ids(b),'rules':[{'description':'全表复查','evidence':'合成反馈'}],'summary':'已修订。'}
+        loop.revise_run(self.run,b,res)
+        loop.sample_run(self.run,semantic(b,loop.status(self.run)['batch_rules']))
+        page=loop.review_html(self.run,'synthetic-token')
+        self.assertIn('个合成测试输入',page)
+        self.assertIn('修改后用来回归',page)
+        self.assertIn('修改前后对照',page)
+
+    def test_sample_represents_rare_tools_when_capacity_allows(self):
+        b=bundle(100)
+        contract={'entry':'voice','parameters':{'type':'object'}}
+        b['tool_catalog']['tools']={'demo_common':contract,'demo_rare':contract}
+        b['assertions']={loop.row_id(r):{'tools':[{'name':'demo_rare' if i==2 else 'demo_common','arguments':{}}]}
+                         for i,r in enumerate(b['rows'])}
+        first=self.start(b)
+        self.assertIn('3/1',first['new_ids'])
+
+    def test_review_page_shows_cross_case_sources_and_old_assertions(self):
+        b=bundle(2);b['assertions']={'2/1':{'depends_on':['1/1']}}
+        first=self.start(b)
+        loop.submit_feedback(self.run,self.feedback(first,['1/1']))
+        b['rows'][0]['对话文本']='跨用例的新来源话术。'
+        b['rows'][0]['ASR 必含词']=['来源话术']
+        b['assertions']['2/1']['condition']='这是新增的关联条件'
+        res={'batch_id':first['id'],'inspected_ids':loop.row_ids(b),'rules':[{'description':'检查来源','evidence':'合成反馈'}],'summary':'已全量复查。'}
+        loop.revise_run(self.run,b,res)
+        loop.sample_run(self.run,semantic(b,loop.status(self.run)['batch_rules']))
+        page=loop.review_html(self.run,'synthetic-token')
+        section=page.split('<h2>2/1')[1]
+        self.assertIn('跨用例的新来源话术',section)
+        self.assertIn('第1个合成测试输入',section)
+        self.assertIn('这是新增的关联条件',section)
+
+    def test_local_http_review_rejects_forgery_and_requires_explicit_complete_feedback(self):
+        b=bundle(1);b['rows'][0]['对话文本']='<script>synthetic_input</script>'
+        b['rows'][0]['ASR 必含词']=['synthetic_input']
+        first=self.start(b)
+        script=ROOT/'skills/bumi-real-robot-datasets/scripts/review_loop.py'
+        process=subprocess.Popen([sys.executable,'-X','utf8',str(script),'serve','--run-dir',str(self.run)],
+                                 stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf-8')
+        def cleanup():
+            if process.poll() is None:process.terminate()
+            process.communicate(timeout=10)
+        self.addCleanup(cleanup)
+        ready=queue.Queue()
+        threading.Thread(target=lambda:ready.put(process.stdout.readline()),daemon=True).start()
+        address=json.loads(ready.get(timeout=10))['review_url']
+        with urlopen(address,timeout=5) as response:
+            page=response.read().decode('utf-8')
+            self.assertIn("default-src 'none'",response.headers['Content-Security-Policy'])
+        self.assertIn('&lt;script&gt;',page);self.assertNotIn('<script>',page)
+        self.assertEqual(page.count('<details>'),page.count('</details>'))
+        for req in [Request(address,headers={'Host':'evil.invalid'}),
+                    Request(address+'submit',data=b'x=1',headers={'Origin':'https://evil.invalid'})]:
+            with self.assertRaises(HTTPError) as error:urlopen(req,timeout=5)
+            self.assertEqual(error.exception.code,403)
+        token=re.search('name="token" value="([^"]+)"',page).group(1)
+        form={'token':token,'batch_id':first['id'],'dataset_hash':first['dataset_hash'],'reviewer':'synthetic-http-test','completed':'yes'}
+        with self.assertRaises(HTTPError) as error:
+            urlopen(address+'submit',data=urlencode(form).encode(),timeout=5)
+        self.assertEqual(error.exception.code,400)
+        self.assertEqual(loop.status(self.run)['stage'],'awaiting_review')
+        for identity in first['new_ids']:form['result:'+identity]='pass'
+        with urlopen(address+'submit',data=urlencode(form).encode(),timeout=5) as response:self.assertEqual(response.status,200)
+        process.wait(timeout=10)
+        self.assertEqual(loop.status(self.run)['stage'],'completed')
+
+    def test_asr_keywords_are_taken_from_the_utterance(self):
+        b=bundle(1)
+        b['rows'][0]['ASR 必含词']=['不存在于原话的热词']
+        self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
+
+
+if __name__ == '__main__':unittest.main()

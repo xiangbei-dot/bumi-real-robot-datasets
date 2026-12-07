@@ -1,0 +1,14 @@
+[
+  {"id":"STR01","name":"字段与编号","method":"program","rule":"必填字段完整，Session/Turn唯一、连续，同用例相邻。"},
+  {"id":"STR02","name":"本批数量","method":"program","rule":"按用户话术轮数统计，服从本批目标及明确容差。"},
+  {"id":"CAT01","name":"场景归属","method":"program+semantic","rule":"按本批场景顺序，一个完整用例只归一个场景；记忆专项集中记忆场景。"},
+  {"id":"SCO01","name":"可评分考点","method":"program+semantic","rule":"考点分条编号；中文考点与结构化断言一致，缺少映射不能冒充已检查。"},
+  {"id":"MEM01","name":"记忆来源与身份","method":"program+semantic","rule":"完整主体与事实有预置或先前告知来源；短期上下文与长期检索分开取证。"},
+  {"id":"MEM02","name":"长期间隔与隔离","method":"program+runtime","rule":"分别计每项变更的完整同身份间隔轮；至少10轮且满足实际窗口。恢复历史等来源需实测核验。"},
+  {"id":"TOL01","name":"工具与入口","method":"program","rule":"对照本批版本清单，区分语音、内置、App和系统内部工具；不能以内部名要求模型直接调用。"},
+  {"id":"TOL02","name":"参数与分支","method":"program+semantic","rule":"固定参数按契约检查；动态参数、条件、顺序与返回事实按逐轮语义复核，未知Schema关键字标待确认。"},
+  {"id":"HUM01","name":"说话人与条件","method":"program+semantic","rule":"登记主体、访客、记忆身份和场地前置对应；访客由真实未登记参与者发声。"},
+  {"id":"DIA01","name":"自然连贯与回答独立","method":"semantic","rule":"固定后句不预设机器人已回答、拒绝或执行成功；允许用户已给信息的自然延续。"},
+  {"id":"SEM01","name":"全量语义复核","method":"agent","rule":"复核全部当前轮次，绑定数据、规则及本批反馈版本；检查结果不是机器人实测通过证明。"},
+  {"id":"REV01","name":"人工反馈闭环","method":"program+agent","rule":"显式完整提交后才接受核验；全量同类排查、变更回归、从剩余条目重新抽样并保留历史。"}
+]
