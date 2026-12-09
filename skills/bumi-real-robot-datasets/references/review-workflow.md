@@ -9,7 +9,7 @@ python "<SKILL_DIR>/scripts/review_loop.py" init --bundle input.json --run-dir r
 python "<SKILL_DIR>/scripts/review_loop.py" check --run-dir runs/batch-a
 ```
 
-第一次检查会标记SEM01待确认。代理必须逐条读取全部话术与关联材料，按`semantic-template.json`填写一份`semantic-review.json`，不能只复制模板改成完成。填写当前数据／检查器／本批反馈摘要、实际复核人标识、全部已读ID和发现的问题。开放问题保留原文证据，不确定的工具来源不得判不存在。
+第一次检查会标记SEM01待确认。代理必须读取`learned-rules.json`中的适用范围和检查判据，再逐条读取全部话术与关联材料，按`semantic-template.json`填写一份`semantic-review.json`，不能只复制模板改成完成。填写当前数据／提示词／检查器／本批反馈摘要、实际复核人标识、全部已读ID和发现的问题。开放问题保留原文证据，不确定的工具来源不得判不存在。
 
 ```sh
 python "<SKILL_DIR>/scripts/review_loop.py" sample --run-dir runs/batch-a --semantic-review runs/batch-a/semantic-review.json
@@ -18,14 +18,14 @@ python "<SKILL_DIR>/scripts/review_loop.py" serve --run-dir runs/batch-a
 
 `sample`仅在自动检查无阻断项且全量语义复核记录对应当前版本时成功。服务只监听127.0.0.1，输出本地URL。代理把URL交给用户，在当前会话等待服务完成：人工页面逐条选择、填写问题并勾选本批完成后提交，服务退出并输出阶段。不要模拟人工意见，也不要把没有评论当通过。
 
-有问题时阶段变为`needs_revision`。代理根据人工反馈归纳可泛化的**本批规则**，逐句检查所有同类问题，修复整例相关字段。新bundle保留已审ID，记录修复说明：
+有问题时阶段变为`needs_revision`。代理根据人工反馈归纳**本批检查规则**，逐句检查所有同类问题，修复整例相关字段。同时按[反馈沉淀](feedback-learning.md)检查现有规则，未覆盖的通用问题写入共享经验，已有规则按需补强，本批专属条件不写成通用要求。新bundle保留已审ID，记录修复说明：
 
 ```json
 {
   "batch_id": "batch-001",
   "inspected_ids": ["1/1", "2/1"],
   "rules": [{"description": "本批新增的同类问题检查规则", "evidence": "人工原反馈及代表原句"}],
-  "summary": "实际检查范围、发现的同类问题及联动修复说明"
+  "summary": "实际检查范围、同类修复；规则覆盖判断、规则ID或位置、新增或补强文件及同步结果"
 }
 ```
 
@@ -47,19 +47,20 @@ python "<SKILL_DIR>/scripts/review_loop.py" semantic-template --run-dir runs/bat
 - `feedback/`：明确提交的人工判断。
 - `resolutions/`：本批新增规则和全量修复记录。
 - `semantic-reviews/`：绑定版本的语义复核声明与证据。
+- `rule-snapshots/`：按摘要保存每批实际使用的规则、提示词（含默认入口）及检查器内容；更新后仍保留旧版供对照。
 - `check-report.md`：全量检查结论与待确认项。
 - `final-report.md`：实际人工覆盖与交付结论。
 
 旧人工通过绑定整例内容和全局前置的摘要；相同用例、被引用来源或全局资料变化会使相关通过项失效。每批新样本不重复抽取，回归项单列并附修改前后对照。规则／工具／预置变化的影响范围须在语义复核中再次确认。
 
-每次只接受当前批次、当前数据和当前规则的完整提交。剩余不足20条时全抽；没有新条目仍有修复项时只做回归。人工本轮无问题时可结束，不要求每条都被人工看过，报告按实际覆盖率表述。
+每次只接受当前批次、当前数据和当前规则的完整提交。抽样前核对语义声明、检查报告、规则快照与当前版本一致；过程中发生更新则终止并重新复核，不混用新旧判据。升级前没有内容快照的旧批次只保留原摘要，不能声称已还原旧规则。剩余不足20条时全抽；没有新条目仍有修复项时只做回归。人工本轮无问题时可结束，不要求每条都被人工看过，报告按实际覆盖率表述。
 
 ## 外部表格
 
-检查器升级使旧批次规则摘要失效时，保留旧版本、反馈和抽样证据，执行：
+检查器、提示词或共享经验更新使旧批次规则摘要失效时，保留旧版本、反馈和抽样证据。已有人工问题先通过revise修复全表并按新规则重审；待审或已完成阶段执行：
 
 ```sh
-python "<SKILL_DIR>/scripts/review_loop.py" refresh --run-dir runs/batch-a --reason "检查器升级，按新规则重审"
+python "<SKILL_DIR>/scripts/review_loop.py" refresh --run-dir runs/batch-a --reason "规则或提示词更新，按新版本重审"
 ```
 
 `refresh`只处理规则摘要变化，不可用来跳过人工问题修复。已见条目全部回归，重新全量语义复核再抽样；旧批次不能提交。不手改state或删除旧审核证据。已完成运行重开后，旧final-report只代表历史版本，当前状态以state和新报告为准。

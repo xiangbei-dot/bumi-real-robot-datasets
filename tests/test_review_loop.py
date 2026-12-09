@@ -3,6 +3,7 @@ import importlib.util
 import json
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,7 @@ import threading
 import unittest
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request, ProxyHandler, build_opener
 from unittest.mock import patch
 from pathlib import Path
 
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('review_loop', ROOT / 'skills/bumi-real-robot-datasets/scripts/review_loop.py')
 loop = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(loop)
+urlopen=build_opener(ProxyHandler({})).open
 
 
 def bundle(n=45):
@@ -206,7 +208,8 @@ class ReviewLoopTests(unittest.TestCase):
     def test_rule_upgrade_can_refresh_without_losing_prior_evidence(self):
         first=self.start(bundle(3))
         old=(self.run/'batches'/f"{first['id']}.json").read_bytes()
-        with patch.object(loop,'rules_hash',return_value='upgraded-rule-hash'):
+        snapshot=loop.rules_snapshot();snapshot['instructions']['synthetic-version']='upgraded-rule-hash'
+        with patch.object(loop,'rules_snapshot',return_value=snapshot):
             with self.assertRaises(loop.LoopError):
                 loop.submit_feedback(self.run,self.feedback(first))
             reopened=loop.refresh_run(self.run,'检查器升级，重新检查和核验。')
@@ -309,6 +312,100 @@ class ReviewLoopTests(unittest.TestCase):
         b=bundle(1)
         b['rows'][0]['ASR 必含词']=['不存在于原话的热词']
         self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
+
+    def skill_copy(self):
+        target=Path(self.tmp.name)/'skill-copy'
+        shutil.copytree(ROOT/'skills/bumi-real-robot-datasets',target,ignore=shutil.ignore_patterns('__pycache__'))
+        return target
+
+    def learned_rule(self):
+        return {'id':'LR001','name':'合成反馈规则','method':'semantic',
+                'scope':'合成示例中的固定后续话术', 'rule':'后句不能假设前轮已完成。',
+                'generation':'只承接用户已给条件，或明确条件化后续要求。',
+                'check':'分别假设执行成功和失败，检查后句是否仍成立。',
+                'bad_example':'合成反例：你已经调好了，就保持这样。',
+                'good_example':'合成正例：请查一下当前状态，有结果时告诉我。',
+                'source':'合成反馈摘要，不含真实人员或原始记录。'}
+
+    def test_prompt_and_learned_rule_changes_invalidate_old_semantic_review(self):
+        skill=self.skill_copy()
+        with patch.object(loop,'RULE_FILE',skill/'references/quality-rules.json'):
+            old_hash=loop.rules_hash();previous=semantic(self.data)
+            prompt=skill/'references/generation-brief.md'
+            prompt.write_text(prompt.read_text(encoding='utf-8')+'\n合成的新增生成约束。\n',encoding='utf-8')
+            self.assertNotEqual(old_hash,loop.rules_hash())
+            self.assertTrue(loop.check_bundle(self.data,previous)['blocking'])
+            old_hash=loop.rules_hash()
+            loop.write_json(skill/'references/learned-rules.json',[self.learned_rule()])
+            self.assertNotEqual(old_hash,loop.rules_hash())
+
+    def test_learned_rules_are_available_to_future_checks_and_require_both_instructions(self):
+        skill=self.skill_copy()
+        with patch.object(loop,'RULE_FILE',skill/'references/quality-rules.json'):
+            learned=skill/'references/learned-rules.json'
+            loop.write_json(learned,[self.learned_rule()])
+            self.assertIn('LR001',{r['id'] for r in loop.rulebook()})
+            review=semantic(self.data)
+            review['findings']=[{'rule':'LR001','row_id':'1/1','message':'合成检查发现','evidence':'合成原话'}]
+            issues=loop.check_bundle(self.data,review)['issues']
+            self.assertTrue(any(i['rule']=='LR001' for i in issues))
+            invalid=self.learned_rule();del invalid['generation']
+            loop.write_json(learned,[invalid])
+            with self.assertRaises(loop.LoopError):loop.rulebook()
+            duplicate=self.learned_rule();duplicate['id']='DIA01'
+            loop.write_json(learned,[duplicate])
+            with self.assertRaises(loop.LoopError):loop.rulebook()
+
+    def test_learning_during_revision_invalidates_all_previously_seen_items(self):
+        first=self.start()
+        bad=first['new_ids'][0]
+        loop.submit_feedback(self.run,self.feedback(first,[bad]))
+        revised=copy.deepcopy(self.data)
+        revised['rows'][int(bad.split('/')[0])-1]['对话文本']+='修订。'
+        resolution={'batch_id':first['id'],'inspected_ids':loop.row_ids(revised),
+                    'rules':[{'description':'更新通用经验后全量排查','evidence':'合成反馈'}],
+                    'summary':'修复本批并更新通用规则。'}
+        snapshot=loop.rules_snapshot();snapshot['instructions']['synthetic-version']='new-prompt-and-learned-rules'
+        with patch.object(loop,'rules_snapshot',return_value=snapshot):
+            state=loop.revise_run(self.run,revised,resolution)
+            self.assertTrue(set(first['new_ids'])<=set(state['regression']))
+            second=loop.sample_run(self.run,semantic(revised,state['batch_rules']))
+            self.assertFalse(set(first['new_ids'])&set(second['new_ids']))
+
+    def test_default_invocation_prompt_is_bound_to_rule_version(self):
+        skill=self.skill_copy()
+        with patch.object(loop,'RULE_FILE',skill/'references/quality-rules.json'):
+            previous=loop.rules_hash()
+            prompt=skill/'agents/openai.yaml'
+            prompt.write_text(prompt.read_text(encoding='utf-8')+'\n# synthetic metadata revision\n',encoding='utf-8')
+            self.assertNotEqual(previous,loop.rules_hash())
+
+    def test_sampling_cannot_mix_old_semantic_and_new_rule_version(self):
+        b=bundle(1);loop.init_run(self.run,b);review=semantic(b)
+        calls=0
+        def changing_version():
+            nonlocal calls
+            calls+=1
+            return review['rules_hash'] if calls==1 else 'changed-during-sampling'
+        with patch.object(loop,'rules_hash',side_effect=changing_version):
+            with self.assertRaises(loop.LoopError):loop.sample_run(self.run,review)
+        self.assertEqual(loop.status(self.run)['stage'],'checking')
+
+    def test_rule_snapshot_retains_old_experience_after_refresh(self):
+        skill=self.skill_copy()
+        with patch.object(loop,'RULE_FILE',skill/'references/quality-rules.json'):
+            learned=skill/'references/learned-rules.json';rule=self.learned_rule()
+            rule['rule']='OLD_SYNTHETIC_RULE';loop.write_json(learned,[rule])
+            b=bundle(1);first=self.start(b)
+            snapshot=self.run/first['rules_snapshot']
+            self.assertIn('OLD_SYNTHETIC_RULE',snapshot.read_text(encoding='utf-8'))
+            self.assertEqual(loop.digest(loop.read_json(snapshot)),first['rules_hash'])
+            rule['rule']='NEW_SYNTHETIC_RULE';loop.write_json(learned,[rule])
+            loop.refresh_run(self.run,'更新合成经验')
+            second=loop.sample_run(self.run,semantic(b))
+            self.assertIn('OLD_SYNTHETIC_RULE',snapshot.read_text(encoding='utf-8'))
+            self.assertNotEqual(first['rules_snapshot'],second['rules_snapshot'])
+            self.assertEqual(loop.status(self.run)['stage'],'awaiting_review')
 
 
 if __name__ == '__main__':unittest.main()

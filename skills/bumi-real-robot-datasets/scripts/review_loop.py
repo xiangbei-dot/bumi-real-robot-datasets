@@ -60,11 +60,39 @@ def write_json(path, value):
 
 
 def rulebook():
-    return read_json(RULE_FILE)
+    base = read_json(RULE_FILE)
+    learned_file = RULE_FILE.with_name('learned-rules.json')
+    try:
+        learned = read_json(learned_file)
+    except FileNotFoundError as exc:
+        raise LoopError('缺少共享经验规则文件，不能跳过后继续检查') from exc
+    if not isinstance(learned, list):raise LoopError('共享经验规则须为数组')
+    known = {r['id'] for r in base}
+    text_fields = ['id','name','scope','rule','generation','check','bad_example','good_example','source']
+    for rule in learned:
+        if (not isinstance(rule,dict)
+                or any(not isinstance(rule.get(k),str) or not rule[k].strip() for k in text_fields)
+                or rule.get('method') not in ('semantic','program','program+semantic')):
+            raise LoopError('经验规则须有适用范围、生成约束、检查判据、正反例及脱敏来源')
+        if rule['id'] in known:raise LoopError('经验规则ID重复：'+rule['id'])
+        if not re.fullmatch(r'LR[0-9]{3,6}',rule['id']):raise LoopError('经验规则ID须为LR加3—6位数字')
+        known.add(rule['id'])
+    return base + learned
+
+
+def rules_snapshot():
+    root = RULE_FILE.parents[1]
+    paths = [root/'SKILL.md'] + sorted(p for p in (root/'references').rglob('*')
+                                      if p.is_file() and p.suffix in ('.md','.json'))
+    metadata = root/'agents/openai.yaml'
+    if metadata.exists():paths.append(metadata)
+    instructions = {p.relative_to(root).as_posix():p.read_text(encoding='utf-8-sig') for p in paths}
+    return {'rules':rulebook(), 'instructions':instructions,
+            'checker':Path(__file__).read_text(encoding='utf-8-sig')}
 
 
 def rules_hash():
-    return digest({'rules': rulebook(), 'checker': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()})
+    return digest(rules_snapshot())
 
 
 def row_id(row):
@@ -79,7 +107,7 @@ def semantic_template(bundle, batch_rules=None):
     return {'dataset_hash': digest(bundle), 'rules_hash': rules_hash(),
             'batch_rules_hash': digest(batch_rules or []), 'status': 'pending',
             'reviewer': '', 'reviewed_ids': [], 'findings': [],
-            'instruction': '逐条读全部当前话术、上下文、考点、来源及本批反馈。完成后填写reviewed_ids、结论和证据；不要伪造人工审核。'}
+            'instruction': '读取共享经验规则，逐条读全部当前话术、上下文、考点、来源及本批反馈。完成后填写reviewed_ids、结论和证据；不要伪造人工审核。'}
 
 
 def schema_problems(value, schema, path='arguments'):
@@ -516,7 +544,12 @@ def sample_run(run, semantic):
         state,bundle=load_run(run)
         if state['stage']=='awaiting_review':return read_json(run/'batches'/f"{state['pending_batch']}.json")
         if state['stage']!='checking':raise LoopError('先处理人工反馈并revise；已完成的运行不重新抽样')
+        snapshot=rules_snapshot();snapshot_hash=digest(snapshot)
         report=check_bundle(bundle,semantic,state['batch_rules'])
+        if not report['blocking'] and not (snapshot_hash==report['rules_hash']==semantic['rules_hash']==rules_hash()):
+            report['blocking']=True
+            report['issues'].append({'rule':'SEM01','row_id':'','status':'待确认','blocking':True,
+                                     'message':'抽样期间规则或提示词变化，请按当前版本重新全量复核','evidence':None})
         write_json(run/'check-report.json',report);write_report(run,report)
         if report['blocking']:raise LoopError('全量检查尚有不通过或阻断性待确认项，请查看check-report.md')
         ids=row_ids(bundle);size=bundle['requirements'].get('sample_size',20)
@@ -528,13 +561,18 @@ def sample_run(run, semantic):
         if not fresh and not regression:raise LoopError('无可审核条目；不能在缺少本轮人工提交时自动完成')
         fps=fingerprints(bundle)
         batch={'id':identity,'version':state['version'],'dataset_hash':state['dataset_hash'],
-               'rules_hash':rules_hash(),'batch_rules_hash':digest(state['batch_rules']),
+               'rules_hash':snapshot_hash,'rules_snapshot':f'rule-snapshots/{snapshot_hash}.json',
+               'batch_rules_hash':digest(state['batch_rules']),
                'new_ids':fresh,'regression_ids':regression,
                'fingerprints':{x:fps[x] for x in fresh+regression},
                'report_hash':digest(report),'synthetic':state['synthetic']}
         all_tags=set().union(*(sample_tags(bundle,x) for x in ids))
         selected_tags=set().union(*(sample_tags(bundle,x) for x in fresh+regression))
         batch['unrepresented_tags']=sorted(all_tags-selected_tags)
+        snapshot_file=run/batch['rules_snapshot']
+        if snapshot_file.exists():
+            if digest(read_json(snapshot_file))!=snapshot_hash:raise LoopError('历史规则快照已被修改，不能覆盖')
+        else:write_json(snapshot_file,snapshot)
         write_json(run/'batches'/f'{identity}.json',batch)
         write_json(run/'semantic-reviews'/f'v{state["version"]:03d}.json',semantic)
         feedback={'batch_id':identity,'dataset_hash':state['dataset_hash'],'completed':False,'reviewer':'',
@@ -603,6 +641,10 @@ def revise_run(run, bundle, resolution=None):
         fps=fingerprints(bundle)
         changed=[identity for identity,entry in state['reviews'].items() if entry['fingerprint']!=fps.get(identity)]
         state['regression']=list(dict.fromkeys(state['regression']+changed))
+        if state['batches']:
+            prior_batch=read_json(run/'batches'/f"{state['batches'][-1]}.json")
+            if prior_batch['rules_hash']!=rules_hash():
+                state['regression']=list(dict.fromkeys(state['regression']+state['ever_seen']))
         state['version']+=1;state['dataset_hash']=digest(bundle);state['stage']='checking'
         write_json(run/'versions'/f"v{state['version']:03d}.bundle.json",bundle)
         write_json(run/'state.json',state)
@@ -647,6 +689,10 @@ def review_html(run, token):
            f'<input type="hidden" name="batch_id" value="{esc(batch["id"])}">',
            f'<input type="hidden" name="dataset_hash" value="{esc(batch["dataset_hash"])}">',
            '<label>实际审核人 <input name="reviewer" required maxlength="100"></label>']
+    if batch.get('rules_snapshot'):
+        snapshot=read_json(Path(run)/batch['rules_snapshot'])
+        if digest(snapshot)!=batch['rules_hash']:raise LoopError('当前批次规则快照损坏')
+        parts+=['<details><summary>本批生成与检查规则快照</summary><pre>'+esc(json.dumps(snapshot,ensure_ascii=False,indent=2))+'</pre></details>']
     for identity in batch['regression_ids']+batch['new_ids']:
         row=mapping[identity];context=review_context(bundle,identity)
         parts += ['<article>',f'<h2>{esc(identity)} · {esc(row["一级场景"])} · {"修复回归" if identity in batch["regression_ids"] else "新抽样"}</h2>',
@@ -663,6 +709,12 @@ def review_html(run, token):
             parts += ['<p>上批反馈：'+esc(previous.get('note',''))+'</p>',
                       '<details><summary>修改前后对照（含同用例关联字段）</summary><strong>修改前</strong><pre>'+esc(json.dumps(old_context,ensure_ascii=False,indent=2))+'</pre>',
                       '<strong>修改后</strong><pre>'+esc(json.dumps(context,ensure_ascii=False,indent=2))+'</pre></details>']
+            if old_batch['rules_hash']!=batch['rules_hash']:
+                if old_batch.get('rules_snapshot'):
+                    old_rules=read_json(Path(run)/old_batch['rules_snapshot'])
+                    if digest(old_rules)!=old_batch['rules_hash']:raise LoopError('旧批次规则快照损坏')
+                    parts+=['<details><summary>修改前规则快照（当前规则见页首）</summary><pre>'+esc(json.dumps(old_rules,ensure_ascii=False,indent=2))+'</pre></details>']
+                else:parts+=['<p>旧批次仅保存规则摘要，未保存内容快照，无法还原旧判据。</p>']
         parts += [f'<label>结论 <select name="result:{esc(identity)}" required><option value="">请选择</option><option value="pass">通过</option><option value="fail">有问题</option></select></label>',
                   f'<p><label>问题说明（有问题时必填）<br><textarea name="note:{esc(identity)}" maxlength="4000"></textarea></label></p></article>']
     parts += ['<p><label><input type="checkbox" name="completed" value="yes" required>本批所有条目已核验完成</label></p>',

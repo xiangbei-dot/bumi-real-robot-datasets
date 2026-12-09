@@ -1,4 +1,4 @@
 interface:
   display_name: "真机评测数据集"
-  short_description: "生成真机语音评测数据集，全量质检并按人工反馈循环修复和抽检"
-  default_prompt: "用 $bumi-real-robot-datasets 按我的场景与条数要求生成数据集，自动检查后抽20轮供我核验。"
+  short_description: "生成真机语音评测数据集，循环质检抽检，并从人工反馈沉淀通用规则"
+  default_prompt: "用 $bumi-real-robot-datasets 按我的要求生成数据集，自动检查并抽20轮供我核验，按反馈全表修复并沉淀通用规则。"
