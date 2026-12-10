@@ -1,8 +1,10 @@
 [
   {"id":"STR01","name":"字段与编号","method":"program","rule":"必填字段完整，Session/Turn唯一、连续，同用例相邻。"},
   {"id":"STR02","name":"本批数量","method":"program","rule":"按用户话术轮数统计，服从本批目标及明确容差。"},
-  {"id":"CAT01","name":"场景归属","method":"program+semantic","rule":"按本批场景顺序，一个完整用例只归一个场景；记忆专项集中记忆场景。"},
+  {"id":"CAT01","name":"场景归属","method":"program+semantic","rule":"v2按Turn选择场景，同例可跨场景且保持对话顺序；以记忆为考点的Turn归记忆场景。v1历史格式按旧约束检查。"},
   {"id":"SCO01","name":"可评分考点","method":"program+semantic","rule":"考点分条编号；中文考点与结构化断言一致，缺少映射不能冒充已检查。"},
+  {"id":"SCO02","name":"维度与N/A","method":"program+semantic","rule":"v2每Turn多选维度，选中有考点，未选为N/A；不保留主客观分列，不给未选维度设置评分断言，不将回复内容藏到工具或身体动作考点中。"},
+  {"id":"SCO03","name":"维度覆盖","method":"program+semantic","rule":"按Turn去重统计每维度覆盖，尽量均衡；只按本批明确目标或容差硬性检查，禁止空泛标签凑覆盖。"},
   {"id":"MEM01","name":"记忆来源与身份","method":"program+semantic","rule":"完整主体与事实有预置或先前告知来源；短期上下文与长期检索分开取证。"},
   {"id":"MEM02","name":"长期间隔与隔离","method":"program+runtime","rule":"分别计每项变更的完整同身份间隔轮；至少10轮且满足实际窗口。恢复历史等来源需实测核验。"},
   {"id":"TOL01","name":"工具与入口","method":"program","rule":"对照本批版本清单，区分语音、内置、App和系统内部工具；不能以内部名要求模型直接调用。"},

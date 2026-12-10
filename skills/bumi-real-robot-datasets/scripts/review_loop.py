@@ -20,8 +20,10 @@ import tempfile
 import unicodedata
 from urllib.parse import parse_qs
 
+DIMENSIONS = ('感知理解', '工具调用', '回复质量', '语音表现', '动作交互')
 FIELDS = ['Session', 'Turn', '一级场景', '二级场景', '对话文本', '难易程度',
-          'ASR 必含词', '预期说话人', '客观考点', '主观考点']
+          'ASR 必含词', '预期说话人', '考察维度', '评测考点']
+LEGACY_FIELDS = FIELDS[:8] + ['客观考点', '主观考点']
 RULE_FILE = Path(__file__).resolve().parents[1] / 'references/quality-rules.json'
 MEMORY_KINDS = {'long_read', 'long_write', 'long_update', 'long_delete',
                 'short_read', 'short_write', 'isolation'}
@@ -101,6 +103,21 @@ def row_id(row):
 
 def row_ids(bundle):
     return [row_id(row) for row in bundle['rows']]
+
+
+def is_v2(bundle):
+    return bundle.get('schema_version') == 2
+
+
+def row_fields(bundle):
+    return FIELDS if is_v2(bundle) else LEGACY_FIELDS
+
+
+def dimension_stats(rows):
+    counts={d:sum(d in r.get('考察维度',[]) for r in rows) for d in DIMENSIONS}
+    return ({d:{'turns':n,'ratio':n/len(rows)} for d,n in counts.items()},
+            {'spread':max(counts.values())-min(counts.values()),
+             'missing':[d for d,n in counts.items() if not n]})
 
 
 def semantic_template(bundle, batch_rules=None):
@@ -191,9 +208,15 @@ def shape_problems(bundle):
     for i, row in enumerate(bundle['rows']):
         if not isinstance(row, dict):
             bad.append(f'rows[{i}]须为对象'); continue
-        for key in FIELDS[2:]:
-            if key in row and key != 'ASR 必含词' and not isinstance(row[key], str):
+        for key in row_fields(bundle)[2:]:
+            if key in row and key not in ('ASR 必含词','考察维度','评测考点') and not isinstance(row[key], str):
                 bad.append(f'rows[{i}].{key}须为文本')
+        if is_v2(bundle):
+            if '考察维度' in row and (not isinstance(row['考察维度'],list)
+                                     or any(not isinstance(d,str) for d in row['考察维度'])):
+                bad.append(f'rows[{i}].考察维度须为文本数组')
+            if '评测考点' in row and not isinstance(row['评测考点'],dict):
+                bad.append(f'rows[{i}].评测考点须为按维度分组的对象')
     assertions = bundle.get('assertions', {})
     if not isinstance(assertions, dict):
         bad.append('assertions须为对象')
@@ -238,6 +261,8 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                        'message': message, 'evidence': evidence, 'blocking': blocking})
     if not isinstance(bundle, dict) or not isinstance(bundle.get('rows'), list) or not bundle['rows']:
         return {'blocking': True, 'issues': [{'rule': 'STR01', 'message': 'rows必须为非空数组', 'blocking': True}], 'checked_rounds': 0}
+    if type(bundle.get('schema_version')) is not int or bundle['schema_version'] not in (1,2):
+        return {'blocking':True,'issues':[{'rule':'STR01','message':'schema_version只支持1或2，新生成使用2','blocking':True}],'checked_rounds':len(bundle['rows'])}
     malformed = shape_problems(bundle)
     if malformed:
         for message in malformed:issue('STR01', '', message)
@@ -247,7 +272,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         issue('STR01', '', 'requirements必须是对象'); req = {}
     ids = []; by_id = {}; cases = {}; positions = {}
     for index, row in enumerate(rows):
-        if not isinstance(row, dict) or any(k not in row for k in FIELDS):
+        if not isinstance(row, dict) or any(k not in row for k in row_fields(bundle)):
             issue('STR01', str(index + 1), '缺少规定的10个字段'); continue
         if (not isinstance(row['Session'], (str, int)) or isinstance(row['Session'], bool)
                 or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', str(row['Session']))
@@ -258,7 +283,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
             issue('STR01', identity, '编号重复')
         ids.append(identity); by_id[identity] = row; positions[identity] = index
         cases.setdefault(str(row['Session']), []).append(row)
-        for key in ['一级场景', '二级场景', '对话文本', '预期说话人', '主观考点']:
+        for key in ['一级场景', '二级场景', '对话文本', '预期说话人'] + ([] if is_v2(bundle) else ['主观考点']):
             if not isinstance(row[key], str) or not row[key].strip():
                 issue('STR01', identity, key + '不能为空')
         if row['难易程度'] not in ('简单', '困难'):
@@ -274,12 +299,25 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
             for keyword in keywords:
                 if normalize(keyword) not in normalize(row['对话文本']):
                     issue('SCO01', identity, 'ASR热词应直接取原话词组，不能用概括或改写替代', keyword)
-        for key in ['客观考点', '主观考点']:
+        for key in ([] if is_v2(bundle) else ['客观考点', '主观考点']):
             text = row[key]
             if not isinstance(text, str):issue('SCO01', identity, key + '应为编号文本'); continue
             nums = [int(x) for x in re.findall(r'(?m)^\s*([0-9]+)[.．、]', text)]
             if text.strip() and (not nums or nums != list(range(1, len(nums) + 1))):
                 issue('SCO01', identity, key + '须从1连续分条编号')
+        if is_v2(bundle):
+            selected=row['考察维度'];criteria=row['评测考点']
+            if not selected or len(selected)!=len(set(selected)) or set(selected)-set(DIMENSIONS):
+                issue('SCO02',identity,'考察维度须为至少一个有效且不重复的五维名称')
+            if set(criteria)!=set(DIMENSIONS):issue('SCO02',identity,'评测考点须明确包含五维，未选填N/A')
+            for d in DIMENSIONS:
+                points=criteria.get(d)
+                if d not in selected:
+                    if points!='N/A':issue('SCO02',identity,'未选维度须为N/A且不得设置考点',d)
+                elif (not isinstance(points,list) or not points
+                      or any(not isinstance(p,str) or not p.strip() or p.strip() in ('N/A','无法判定') for p in points)):
+                    issue('SCO02',identity,'选中维度须有非空考点列表，不得填N/A',d)
+            if '客观考点' in row or '主观考点' in row:issue('SCO02',identity,'v2不再使用主观/客观考点列')
         member = req.get('member_speaker')
         if member and row['预期说话人'] not in (member, req.get('visitor_label', '未登记访客')):
             issue('HUM01', identity, '说话人与本批登记主体／访客不符')
@@ -289,9 +327,9 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         idx = [i for i, r in enumerate(rows) if isinstance(r, dict) and str(r.get('Session')) == sid]
         if idx != list(range(min(idx), max(idx) + 1)):
             issue('STR01', sid, '同用例不相邻')
-        if len({r['一级场景'] for r in group}) != 1:
+        if not is_v2(bundle) and len({r['一级场景'] for r in group}) != 1:
             issue('CAT01', sid, '一个用例跨越多个一级场景')
-        if len({r['难易程度'] for r in group}) != 1:
+        if not is_v2(bundle) and len({r['难易程度'] for r in group}) != 1:
             issue('SCO01', sid, '同用例难度不一致')
     target = req.get('target_rounds'); tolerance = req.get('round_tolerance', 0)
     if type(target) is not int or target < 1 or type(tolerance) is not int or tolerance < 0:
@@ -302,7 +340,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     if not isinstance(scenarios, list) or not scenarios or len(set(scenarios)) != len(scenarios):
         issue('CAT01', '', '须明确本批场景列表及顺序'); scenarios = []
     order = [scenarios.index(r['一级场景']) for r in by_id.values() if r['一级场景'] in scenarios]
-    if any(r['一级场景'] not in scenarios for r in by_id.values()) or order != sorted(order):
+    if any(r['一级场景'] not in scenarios for r in by_id.values()) or (not is_v2(bundle) and order != sorted(order)):
         issue('CAT01', '', '场景不在本批范围或排列乱序')
     for scene in scenarios:
         if not any(r['一级场景'] == scene for r in by_id.values()):issue('CAT01', '', '缺少本批要求场景：' + scene)
@@ -337,10 +375,17 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     for identity, row in by_id.items():
         assertion = assertions.get(identity, {})
         if not isinstance(assertion, dict):issue('SCO01', identity, '结构化考点无效'); continue
-        if isinstance(row['客观考点'],str) and row['客观考点'].strip() and not assertion:
+        if not is_v2(bundle) and row['客观考点'].strip() and not assertion:
             issue('SCO01', identity, '中文客观考点尚未规范化，不能视为已检查', pending=True)
         memories = assertion.get('memory', []); calls = assertion.get('tools', [])
         if not isinstance(memories, list) or not isinstance(calls, list):issue('SCO01', identity, 'memory/tools须为数组');continue
+        if is_v2(bundle):
+            tool_selected='工具调用' in row['考察维度']
+            has_assertions=bool(memories or calls or assertion.get('forbidden_tools'))
+            if tool_selected and not has_assertions:
+                issue('SCO01',identity,'工具调用考点尚未映射到真实工具/内部记忆/禁调断言',pending=True)
+            if has_assertions and not tool_selected:
+                issue('SCO02',identity,'未选工具调用维度，不得设置工具或记忆评分断言')
         if memories and row['一级场景'] != req.get('memory_scenario', '个性化记忆'):
             issue('CAT01', identity, '长期／短期记忆专项须归记忆场景')
         for memory in memories:
@@ -407,6 +452,23 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         missing = {k for k,v in tools.items() if isinstance(v, dict) and v.get('entry') == 'voice'} - covered
         if missing:issue('TOL01', '', '存在未覆盖的普通语音工具', sorted(missing))
 
+    coverage,balance=dimension_stats(list(by_id.values())) if is_v2(bundle) and by_id else ({},{})
+    if coverage:
+        spread=req.get('max_dimension_spread')
+        if spread is not None:
+            if type(spread) is not int or spread<0:issue('SCO03','','max_dimension_spread须为明确的非负整数')
+            elif balance['spread']>spread:issue('SCO03','','维度覆盖差距超过本批明确阈值',balance)
+        targets=req.get('dimension_targets')
+        tolerance=req.get('dimension_tolerance',0)
+        if targets is not None:
+            if (not isinstance(targets,dict) or not targets or set(targets)-set(DIMENSIONS)
+                    or any(type(n) is not int or not 0<=n<=len(rows) for n in targets.values())
+                    or type(tolerance) is not int or tolerance<0):
+                issue('SCO03','','维度目标须为有效维度到Turn数的映射，容差为非负整数')
+            else:
+                for d,n in targets.items():
+                    if abs(coverage[d]['turns']-n)>tolerance:issue('SCO03','','维度覆盖未达到明确目标',{'dimension':d,'target':n,'actual':coverage[d]['turns']})
+        balance['hard_threshold_set']=spread is not None or targets is not None
     expected_semantic = semantic_template(bundle, batch_rules)
     valid_semantic = (isinstance(semantic, dict) and semantic.get('status') == 'completed'
                       and isinstance(semantic.get('reviewer'), str) and bool(semantic['reviewer'].strip())
@@ -425,6 +487,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
             issue(finding['rule'], finding['row_id'], finding['message'], finding['evidence'], pending=finding.get('status') == '待确认')
     return {'dataset_hash': digest(bundle), 'rules_hash': rules_hash(), 'checked_rounds': len(rows), 'cases': len(cases),
             'positive_memory_tool_rounds': len(positive), 'covered_tools': sorted(covered),
+            'schema_version':bundle['schema_version'],'dimension_coverage':coverage,'dimension_balance':balance,
             'issues': issues, 'blocking': any(x['blocking'] for x in issues),
             'semantic_review_recorded': valid_semantic, 'synthetic': bool(bundle.get('synthetic'))}
 
@@ -507,6 +570,7 @@ def sample_tags(bundle, identity):
     a=bundle.get('assertions',{}).get(identity,{})
     count=sum(str(x['Session'])==str(r['Session']) for x in bundle['rows'])
     tags={'scene:'+r['一级场景'],'difficulty:'+r['难易程度'],'dialogue:'+('multi' if count>1 else 'single')}
+    if is_v2(bundle):tags|={'dimension:'+d for d in r['考察维度']}
     tags |= {'memory:'+m['kind'] for m in a.get('memory',[])}
     for call in a.get('tools',[]):
         tags.add('tool:'+call['name'])
@@ -526,13 +590,19 @@ def stratified_sample(bundle, pool, size, cycle):
 
 
 def write_report(run, report, batch=None):
-    lines=['# 数据集质量检查','',f"全量检查：{report['checked_rounds']}轮／{report['cases']}个用例。",
+    lines=['# 数据集质量检查','',f"全量检查：{report['checked_rounds']}轮／{report.get('cases',0)}个用例。",
            '确定性检查与语义复核记录均绑定当前版本；不代表机器人实测通过。',
            '合成演示／测试运行：'+str(report.get('synthetic',False)),
            '', '| 规则 | 位置 | 结论 | 判定依据 |','| --- | --- | --- | --- |']
     for issue in report['issues']:
         vals=[issue['rule'],issue.get('row_id',''),issue.get('status','不通过'),issue['message']]
         lines.append('| '+' | '.join(str(v).replace('|','／').replace('\n','<br>') for v in vals)+' |')
+    if report.get('dimension_coverage'):
+        lines+=['','| 考察维度 | 覆盖Turn数 | 占总Turn比例 |','| --- | --- | --- |']
+        for d,c in report['dimension_coverage'].items():lines.append(f"| {d} | {c['turns']} | {c['ratio']:.1%} |")
+        lines+=['','多选维度分别计数，比例总和可超过100%。',
+                f"最大覆盖差距：{report['dimension_balance']['spread']}；未覆盖维度："+('、'.join(report['dimension_balance']['missing']) or '无'),
+                '未指定硬阈值时，均衡性结合本批条件逐轮语义复核，不自行发明容差。']
     if batch:lines+=['',f"人工抽样：{len(batch['new_ids'])}条新样本；另有{len(batch['regression_ids'])}条变更／修复回归。",
                       '本批未抽到的标签（不等于全量数据未覆盖）：'+('、'.join(batch.get('unrepresented_tags',[])) or '无'),
                       '本轮需显式提交全部待审项。没有评论不代表通过。']
@@ -695,10 +765,17 @@ def review_html(run, token):
         parts+=['<details><summary>本批生成与检查规则快照</summary><pre>'+esc(json.dumps(snapshot,ensure_ascii=False,indent=2))+'</pre></details>']
     for identity in batch['regression_ids']+batch['new_ids']:
         row=mapping[identity];context=review_context(bundle,identity)
+        if is_v2(bundle):
+            criterion_html='<p>考察维度：'+esc('、'.join(row['考察维度']))+'</p><strong>评测考点</strong>'
+            for d in DIMENSIONS:
+                points=row['评测考点'][d]
+                criterion_html+=('<p>'+esc(d)+'：N/A</p>' if points=='N/A' else
+                                 '<p><strong>'+esc(d)+'</strong></p><ol>'+''.join('<li>'+esc(p)+'</li>' for p in points)+'</ol>')
+        else:
+            criterion_html='<strong>客观考点</strong><pre>'+esc(row['客观考点'])+'</pre><strong>主观考点</strong><pre>'+esc(row['主观考点'])+'</pre>'
         parts += ['<article>',f'<h2>{esc(identity)} · {esc(row["一级场景"])} · {"修复回归" if identity in batch["regression_ids"] else "新抽样"}</h2>',
                   f'<p>{esc(row["对话文本"])}</p>',f'<p>说话人：{esc(row["预期说话人"])}；难度：{esc(row["难易程度"])}</p>',
-                  '<strong>客观考点</strong><pre>'+esc(row['客观考点'])+'</pre>',
-                  '<strong>主观考点</strong><pre>'+esc(row['主观考点'])+'</pre>',
+                  criterion_html,
                   '<details><summary>查看整例及依赖、考点、预置与工具来源</summary><pre>'+esc(json.dumps(context,ensure_ascii=False,indent=2))+'</pre></details>',
                   '<details><summary>本批反馈规则</summary><pre>'+esc(json.dumps(state['batch_rules'],ensure_ascii=False,indent=2))+'</pre></details>']
         if identity in state['reviews']:

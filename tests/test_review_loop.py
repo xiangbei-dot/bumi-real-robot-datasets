@@ -44,6 +44,16 @@ def semantic(b, rules=None):
     return result
 
 
+def v2_bundle(n=5):
+    data=bundle(n);data['schema_version']=2
+    for r in data['rows']:
+        r.pop('客观考点');text=r.pop('主观考点')
+        r['考察维度']=['感知理解']
+        r['评测考点']={d:('N/A' if d!='感知理解' else [text.removeprefix('1. ')])
+                      for d in ['感知理解','工具调用','回复质量','语音表现','动作交互']}
+    return data
+
+
 class ReviewLoopTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -275,7 +285,7 @@ class ReviewLoopTests(unittest.TestCase):
         self.assertIn('这是新增的关联条件',section)
 
     def test_local_http_review_rejects_forgery_and_requires_explicit_complete_feedback(self):
-        b=bundle(1);b['rows'][0]['对话文本']='<script>synthetic_input</script>'
+        b=v2_bundle(1);b['rows'][0]['对话文本']='<script>synthetic_input</script>'
         b['rows'][0]['ASR 必含词']=['synthetic_input']
         first=self.start(b)
         script=ROOT/'skills/bumi-real-robot-datasets/scripts/review_loop.py'
@@ -406,6 +416,89 @@ class ReviewLoopTests(unittest.TestCase):
             self.assertIn('OLD_SYNTHETIC_RULE',snapshot.read_text(encoding='utf-8'))
             self.assertNotEqual(first['rules_snapshot'],second['rules_snapshot'])
             self.assertEqual(loop.status(self.run)['stage'],'awaiting_review')
+
+    def test_v2_allows_mixed_scenes_and_difficulty_without_reordering_turns(self):
+        b=v2_bundle(5)
+        for i,r in enumerate(b['rows']):r.update(Session='1',Turn=i+1)
+        b['rows'][1]['难易程度']='困难'
+        b['rows'][0]['一级场景'],b['rows'][4]['一级场景']=b['rows'][4]['一级场景'],b['rows'][0]['一级场景']
+        report=loop.check_bundle(b,semantic(b))
+        self.assertFalse(report['blocking'],report['issues'])
+        first=self.start(b)
+        self.assertEqual(loop.row_ids(loop.load_run(self.run)[1]),['1/1','1/2','1/3','1/4','1/5'])
+        self.assertEqual(loop.submit_feedback(self.run,self.feedback(first))['stage'],'completed')
+
+    def test_v2_dimension_selection_and_na_must_match_exactly(self):
+        for modify in [lambda r:r.update(考察维度=[]),
+                       lambda r:r.update(考察维度=['意图识别']),
+                       lambda r:r.update(考察维度=['感知理解','感知理解']),
+                       lambda r:r['评测考点'].update(感知理解='N/A'),
+                       lambda r:r['评测考点'].update(感知理解=[]),
+                       lambda r:r['评测考点'].update(工具调用=['额外未选的考点']),
+                       lambda r:r['评测考点'].pop('语音表现')]:
+            b=v2_bundle(1);modify(b['rows'][0])
+            self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
+
+    def test_v2_multi_dimension_coverage_counts_turns_not_criteria(self):
+        b=v2_bundle(2);r=b['rows'][0]
+        r['考察维度']=['感知理解','回复质量']
+        r['评测考点']['回复质量']=['解释正确。','回答覆盖指定内容。']
+        report=loop.check_bundle(b,semantic(b))
+        self.assertFalse(report['blocking'],report['issues'])
+        self.assertEqual(report['dimension_coverage']['感知理解']['turns'],2)
+        self.assertEqual(report['dimension_coverage']['回复质量']['turns'],1)
+        self.assertEqual(report['dimension_coverage']['回复质量']['ratio'],0.5)
+        self.assertEqual(report['dimension_coverage']['动作交互']['turns'],0)
+        self.assertEqual(report['dimension_balance']['spread'],2)
+
+    def test_v2_only_explicit_balance_threshold_blocks(self):
+        b=v2_bundle(2)
+        self.assertFalse(loop.check_bundle(b,semantic(b))['blocking'])
+        b['requirements']['max_dimension_spread']=1
+        self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
+        b['requirements']['max_dimension_spread']='unknown'
+        self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
+
+    def test_v2_tool_assertions_cannot_grade_an_unselected_dimension(self):
+        b=v2_bundle(1)
+        b['tool_catalog']['tools']={'demo_status':{'entry':'voice','parameters':{'type':'object'}}}
+        b['assertions']={'1/1':{'tools':[{'name':'demo_status','arguments':{}}]}}
+        self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
+        b['rows'][0]['考察维度'].append('工具调用')
+        b['rows'][0]['评测考点']['工具调用']=['成功调用demo_status，参数为空对象。']
+        self.assertFalse(loop.check_bundle(b,semantic(b))['blocking'])
+        b['assertions']={}
+        self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
+
+    def test_v2_sampling_represents_selected_dimensions(self):
+        b=v2_bundle(30)
+        r=b['rows'][2];r['考察维度']=['动作交互']
+        r['评测考点']['感知理解']='N/A';r['评测考点']['动作交互']=['身体按指定方向转动。']
+        first=self.start(b)
+        self.assertIn('3/1',first['new_ids'])
+        self.assertIn('dimension:动作交互',loop.sample_tags(b,'3/1'))
+
+    def test_v2_review_page_displays_dimension_criteria_and_na(self):
+        b=v2_bundle(1);self.start(b)
+        page=loop.review_html(self.run,'synthetic-token')
+        self.assertIn('考察维度：感知理解',page)
+        self.assertIn('评测考点',page)
+        article=page.split('<article>')[1].split('</article>')[0]
+        self.assertIn('工具调用：N/A',article)
+        self.assertNotIn('<strong>客观考点',article)
+        self.assertNotIn('<strong>主观考点',article)
+
+    def test_unknown_schema_is_not_silently_treated_as_legacy(self):
+        b=bundle(1);b['schema_version']=99
+        self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
+
+    def test_public_v2_demo_contracts_and_dimension_coverage(self):
+        data=loop.read_json(ROOT/'skills/bumi-real-robot-datasets/assets/demo.bundle.json')
+        report=loop.check_bundle(data,semantic(data))
+        self.assertEqual(data['schema_version'],2)
+        self.assertFalse(report['blocking'],report['issues'])
+        self.assertEqual(len(data['rows']),25)
+        self.assertTrue(all(c['turns']>0 for c in report['dimension_coverage'].values()))
 
 
 if __name__ == '__main__':unittest.main()
