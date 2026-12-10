@@ -41,11 +41,20 @@ def bundle(n=45):
 def semantic(b, rules=None):
     result = loop.semantic_template(b, rules or [])
     result.update(status='completed', reviewer='synthetic-tests', reviewed_ids=loop.row_ids(b))
+    if 'novelty_review' in result:
+        n=result['novelty_review']
+        n.update(reviewed_ids=loop.row_ids(b),
+                 reviewed_sessions=list(dict.fromkeys(str(r['Session']) for r in b['rows'])),
+                 reviewed_history_batches=[h['batch_id'] for h in b.get('novelty',{}).get('history',[])])
+        for d in n['candidate_decisions']:
+            d.update(verdict='distinct',reason='合成测试序号对应独立测试输入，不代表自然话术设计通过。')
     return result
 
 
 def v2_bundle(n=5):
     data=bundle(n);data['schema_version']=2
+    data['novelty']={'mode':'new','history_scope':'first_batch','history':[],
+                     'scope_note':'合成测试首次批次，仅用于验证程序。'}
     for r in data['rows']:
         r.pop('客观考点');text=r.pop('主观考点')
         r['考察维度']=['感知理解']
@@ -492,13 +501,12 @@ class ReviewLoopTests(unittest.TestCase):
         b=bundle(1);b['schema_version']=99
         self.assertTrue(loop.check_bundle(b,semantic(b))['blocking'])
 
-    def test_public_v2_demo_contracts_and_dimension_coverage(self):
-        data=loop.read_json(ROOT/'skills/bumi-real-robot-datasets/assets/demo.bundle.json')
+    def test_minimal_v2_fixture_is_separate_from_skill_package(self):
+        data=v2_bundle(2)
         report=loop.check_bundle(data,semantic(data))
         self.assertEqual(data['schema_version'],2)
         self.assertFalse(report['blocking'],report['issues'])
-        self.assertEqual(len(data['rows']),25)
-        self.assertTrue(all(c['turns']>0 for c in report['dimension_coverage'].values()))
+        self.assertFalse((ROOT/'skills/bumi-real-robot-datasets/assets/demo.bundle.json').exists())
 
 
 if __name__ == '__main__':unittest.main()

@@ -13,6 +13,7 @@ bundle是检查器内部的公开中间格式，不是机器人平台导入格�
 | tool_catalog | 本批已授权工具清单及来源／版本，不能从示例推断实机能力 |
 | memory_preload | 已确认的合成初始事实，每条含id、owner、text |
 | assertions | 按“Session/Turn”索引的可检查考点与依赖 |
+| novelty | v2必填：生成模式、实际历史对照范围及私有历史快照；见[内容查重格式](novelty.md) |
 
 v2的`rows`字段：Session、Turn、一级场景、二级场景、对话文本、难易程度、ASR 必含词、预期说话人、考察维度、评测考点。同Session各Turn可跨场景和难度，按原顺序相邻排列，不强制按场景全表排序。
 
@@ -25,7 +26,7 @@ v2的`rows`字段：Session、Turn、一级场景、二级场景、对话文本�
   "考察维度": ["回复质量"],
   "评测考点": {
     "感知理解": "N/A", "工具调用": "N/A",
-    "回复质量": ["回应用户既体谅朋友又感到失落的情绪，不责怪用户。"],
+    "回复质量": ["本Turn要求回答的具体事实或内容要点。"],
     "语音表现": "N/A", "动作交互": "N/A"
   }
 }
@@ -89,9 +90,9 @@ v2的`tools`、`memory`、`forbidden_tools`是工具调用维度评分断言：�
 
 ```json
 {
-  "memory_preload": [{"id": "drink", "owner": "测试用户甲", "text": "测试用户甲平时喜欢燕麦奶拿铁"}],
+  "memory_preload": [{"id": "fact-a", "owner": "测试用户甲", "text": "测试用户甲的本批合成事实A。"}],
   "assertions": {
-    "1/1": {"memory": [{"kind": "long_read", "owner": "测试用户甲", "fact": "drink", "source": "preload"}]},
+    "1/1": {"memory": [{"kind": "long_read", "owner": "测试用户甲", "fact": "fact-a", "source": "preload"}]},
     "2/1": {"memory": [{"kind": "short_write", "owner": "测试用户甲", "fact": "temporary-code"}]},
     "2/2": {"memory": [{"kind": "short_read", "owner": "测试用户甲", "fact": "temporary-code", "source": "2/1"}]}
   }
@@ -107,3 +108,5 @@ kind支持long_read／long_write／long_update／long_delete／short_read／shor
 `depends_on`可列其他轮次ID，须存在且无循环。整例上下文、用例全部轮次的传递依赖及全局需求／清单／预置进入人工通过摘要；修改会使关联通过失效。隐含依赖需由语义复核补全。
 
 语义复核必须使用脚本输出的模板：完成后status=completed，填写reviewer、当前全部reviewed_ids。每项finding包含rule（质量规则ID）、row_id、message、evidence，待确认项status=待确认。三个摘要任何一个变化都须重新复核；模板默认pending，不能当作检查通过结果。
+
+v2还须填写模板中的`novelty_review`：覆盖全部Turn、Session和声明的历史批次，对每对文字候选给实际结论及理由。历史快照变化进入数据摘要，使旧记录失效。历史v2升级时在新版本补真实范围，不静默把旧批次标为首次生成。

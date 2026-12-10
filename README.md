@@ -2,6 +2,8 @@
 
 一次提交需求，代理生成数据、自动全量质检，再分批抽约20轮交给人核验。发现问题后全表排查同类原因、联动修复、重新检查并抽新样本；人工本轮无问题后结束。
 
+默认每批重新构思话术、具体情境与多轮剧情。历史数据仅在私有运行区供查重；换人名、数字或同义词仍可能是重复。Skill不携带完整话术题库。工具、维度及用户指定的身份和固定预置可以沿用。
+
 新版生成格式为v2：以Turn为单位，同一用例允许跨场景和难度；每Turn多选考察维度，考点按五维分组，未选为N/A。五维是感知理解（含意图识别）、工具调用、回复质量、语音表现、动作交互。只评所选维度下列出的考点，不再分主客观，不默认前三维必评。
 
 **状态：可运行的本地预发布版。许可证尚未确定，暂未授予开源使用许可；不作为已完成许可的开源发行。**
@@ -18,7 +20,7 @@
 
 首次可以让Codex执行这句需求：
 
-> 用 $bumi-real-robot-datasets 生成75个Turn的真机语音评测数据集，覆盖五个场景，同一用例各Turn可跨场景。每Turn选择一个或多个考察维度，各维度覆盖量尽量均衡，未选维度为N/A。登记用户为测试用户甲，访客由其他人录制；使用我提供的当前工具与记忆资料。先本地生成、全量检查，再抽20个Turn给我核验，按反馈全表修复并沉淀未覆盖的通用规则。先不上传平台。
+> 用 $bumi-real-robot-datasets 生成全新75个Turn的真机语音评测数据集，覆盖五个场景，同一用例各Turn可跨场景。每Turn选择一个或多个考察维度，各维度覆盖量尽量均衡，未选维度为N/A。登记用户为测试用户甲，访客由其他人录制；使用我提供的当前工具与记忆资料。先本地生成、全量检查并对照已授权历史查重，再抽20个Turn给我核验，按反馈全表修复并沉淀未覆盖的通用规则。先不上传平台。
 
 也可说“检查这份已有数据集，先只出问题报告”。没有提供的工具、权限、记忆和窗口条件会列为待确认，不能猜测。
 
@@ -44,6 +46,8 @@
 
 Python负责数量、字段、轮次、场景范围、维度/N/A一致性、覆盖统计、工具参数Schema、记忆来源ID／间隔、抽样和版本状态。自然语言生成、逐Turn难度考点计数、维度是否名副其实、均衡合理性、语义复核和同类修复由宿主代理完成，不额外连接模型API，也不内置模型Key。
 
+v2必须声明生成模式与历史范围。程序对当前及历史话术、完整多轮序列做相同／近似文本筛查；代理逐Turn、整Session核对情境和剧情复用，并逐对解释候选。未处理候选或未完成查重语义记录会阻断抽样。没有取得历史时只能报告本批内部核验，不能声称跨批次已去重。字符相似度是筛查工具，不是新颖性分数。
+
 全量语义复核记录绑定当前数据、提示词、共享经验、检查器及本批反馈规则；旧版本声明不能复用。生成和检查共用经验规则，原始反馈保留在私有记录，公共经验仅使用脱敏摘要与合成正反例。记录可追溯，但不能证明模型一定理解了每句话，人工抽检仍是必要环节。
 
 实机工具是否当轮开放、恢复历史是否残留、现场动作是否完成等，需要实际证据。本项目检查的是**数据设计质量**，不冒充机器人实测评分。
@@ -59,7 +63,7 @@ Python负责数量、字段、轮次、场景范围、维度/N/A一致性、覆�
 | `skills/bumi-real-robot-datasets/references/bundle-format.md` | 输入和语义复核格式 |
 | `skills/bumi-real-robot-datasets/references/checking-guide.md` | 完整语义检查提示词及程序边界 |
 | `skills/bumi-real-robot-datasets/references/review-workflow.md` | 检查、抽样、提交、恢复命令 |
-| `skills/bumi-real-robot-datasets/assets/demo.bundle.json` | 完全合成的25轮示例及虚构工具 |
+| `skills/bumi-real-robot-datasets/references/novelty.md` | 新生成／修订区分、历史对照范围、文本候选及语义查重 |
 | `tests/` | 状态机与质量边界回归测试 |
 | `TESTING.md` | 失败测试、通过结果与现场验证边界 |
 
@@ -67,10 +71,10 @@ Python 3.10及以上，仅标准库。无需安装依赖。下列手工命令在
 
 ```sh
 python -m unittest discover -s tests -v
-python skills/bumi-real-robot-datasets/scripts/review_loop.py init --bundle skills/bumi-real-robot-datasets/assets/demo.bundle.json --run-dir runs/demo
+python skills/bumi-real-robot-datasets/scripts/review_loop.py init --bundle <私有数据文件.json> --run-dir <私有运行目录>
 ```
 
-然后让代理逐条审查示例，并填写运行目录里的`semantic-template.json`为`semantic-review.json`，按[操作说明](skills/bumi-real-robot-datasets/references/review-workflow.md)继续。模板故意为pending，不提供伪造的“全部通过”默认文件。
+替换命令中的两个私有路径。数据由代理按本批需求生成，不能从程序测试复制。然后逐条、整例对照历史，填写运行目录里的`semantic-template.json`为`semantic-review.json`，按[操作说明](skills/bumi-real-robot-datasets/references/review-workflow.md)继续。模板故意为pending，不提供伪造的“全部通过”默认文件。
 
 公开中间bundle与目标平台JSON分开；上传飞书或评测平台须用户授权并适配其当前导入器，确保逐Turn维度及N/A确实控制评分。本次未改任何平台评分器。默认表格只有“数据集”和“规则字典”，数据集10列，以“考察维度／评测考点”替换主客观列，不增加五列分数。
 

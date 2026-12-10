@@ -7,6 +7,7 @@ defects. This program never calls a robot or a model and never publishes data.
 import argparse
 import contextlib
 import copy
+import difflib
 import hashlib
 import html
 import http.server
@@ -101,6 +102,14 @@ def row_id(row):
     return f"{row['Session']}/{int(row['Turn'])}"
 
 
+def valid_identity(row):
+    return (isinstance(row,dict) and isinstance(row.get('Session'),(str,int))
+            and not isinstance(row['Session'],bool)
+            and re.fullmatch(r'[A-Za-z0-9_-]{1,64}',str(row['Session'])) is not None
+            and isinstance(row.get('Turn'),(str,int)) and not isinstance(row['Turn'],bool)
+            and re.fullmatch(r'[1-9][0-9]*',str(row['Turn'])) is not None)
+
+
 def row_ids(bundle):
     return [row_id(row) for row in bundle['rows']]
 
@@ -121,10 +130,136 @@ def dimension_stats(rows):
 
 
 def semantic_template(bundle, batch_rules=None):
-    return {'dataset_hash': digest(bundle), 'rules_hash': rules_hash(),
+    result = {'dataset_hash': digest(bundle), 'rules_hash': rules_hash(),
             'batch_rules_hash': digest(batch_rules or []), 'status': 'pending',
             'reviewer': '', 'reviewed_ids': [], 'findings': [],
             'instruction': '读取共享经验规则，逐条读全部当前话术、上下文、考点、来源及本批反馈。完成后填写reviewed_ids、结论和证据；不要伪造人工审核。'}
+    novelty = novelty_report(bundle)
+    if novelty['active']:
+        result['novelty_review'] = {
+            'comparison_hash': digest(novelty), 'reviewed_ids': [], 'reviewed_sessions': [],
+            'reviewed_history_batches': [],
+            'candidate_decisions': [{'candidate_id':c['candidate_id'], 'verdict':'pending', 'reason':''}
+                                    for c in novelty['candidates']],
+            'instruction':'全量对照当前及历史话术、整例情境、事实组合与剧情；文字候选并非全部语义重复。'
+                          '每对候选填distinct/duplicate/authorized_reuse及理由；授权复用还须authorization原始授权依据。'
+                          '低文字相似的语义重复也写入findings，rule=NOV02，附双方位置及原文。'}
+    return result
+
+
+def novelty_report(bundle):
+    """Text candidate screening only. Semantic novelty is reviewed by the host agent.
+
+    Private historical snapshots are supplied in the private bundle. Never read
+    arbitrary source paths, call a model, or load examples from the Skill package.
+    """
+    meta = bundle.get('novelty')
+    active = is_v2(bundle) or meta is not None
+    report = {'active':active, 'mode':None, 'history_scope':None, 'scope_note':'',
+              'history_sources':[], 'cross_batch_checked':False, 'candidates':[], 'errors':[]}
+    if not active:return report  # Preserve legacy v1 evidence; not a novelty certification.
+    if not isinstance(meta,dict):
+        report['errors'].append('v2须声明novelty生成模式、历史对照范围和私有历史快照');return report
+    mode,scope,history = meta.get('mode'),meta.get('history_scope'),meta.get('history')
+    report.update(mode=mode,history_scope=scope,scope_note=meta.get('scope_note',''))
+    if mode not in ('new','revision','regression','asr_rewrite'):
+        report['errors'].append('mode须为new/revision/regression/asr_rewrite')
+    if scope not in ('first_batch','provided','unavailable'):
+        report['errors'].append('history_scope须为first_batch/provided/unavailable')
+    if not isinstance(meta.get('scope_note'),str) or not meta['scope_note'].strip():
+        report['errors'].append('须说明历史对照范围；无历史时说明实际原因')
+    if not isinstance(history,list):
+        report['errors'].append('history须为数组');return report
+    if (scope=='provided' and not history) or (scope in ('first_batch','unavailable') and history):
+        report['errors'].append('历史快照数量与history_scope声明冲突')
+    seen_batches = set()
+    for h in history:
+        if not isinstance(h,dict) or not isinstance(h.get('batch_id'),str) or not h['batch_id'].strip():
+            report['errors'].append('每份历史须有非空batch_id');continue
+        bid = h['batch_id']
+        if bid in seen_batches or bid=='current':report['errors'].append('历史batch_id须唯一且不能为current')
+        seen_batches.add(bid)
+        if 'context' in h and not isinstance(h['context'],dict):
+            report['errors'].append('历史context须为预置、条件等原始对照资料对象')
+        hs=h.get('rows'); seen_rows=set()
+        if not isinstance(hs,list) or not hs:
+            report['errors'].append('历史rows须为非空数组');continue
+        for r in hs:
+            if (not valid_identity(r)
+                    or not isinstance(r.get('对话文本'),str) or not r['对话文本'].strip()):
+                report['errors'].append('历史行须有有效Session、正整数Turn及对话文本');continue
+            rid=row_id(r)
+            if rid in seen_rows:report['errors'].append('同一历史批次内Session/Turn重复')
+            seen_rows.add(rid)
+        report['history_sources'].append({'batch_id':bid,'source':h.get('source',''),
+                                           'turns':len(hs),'content_hash':digest(h)})
+    if report['errors']:return report
+    current=bundle.get('rows',[])
+    if not isinstance(current,list) or any(not valid_identity(r) or not isinstance(r.get('对话文本'),str) for r in current):
+        report['errors'].append('当前行的编号或话术无效，未执行查重');return report
+    report['cross_batch_checked'] = scope=='provided'
+    def clean(text):
+        return ''.join(c for c in unicodedata.normalize('NFKC',text).casefold() if c.isalnum())
+    def add(kind,left,right,bid):
+        lt='\n'.join(r['对话文本'] for r in left);rt='\n'.join(r['对话文本'] for r in right)
+        a,b=clean(lt),clean(rt)
+        if not a or not b:return
+        # Candidate threshold, not an originality score or semantic pass threshold.
+        score=difflib.SequenceMatcher(None,a,b,autojunk=False).ratio()
+        if a!=b and score<0.65:return
+        item={'kind':kind,'current_ids':[row_id(r) for r in left],
+              'reference_batch':bid,'reference_ids':[row_id(r) for r in right],
+              'current_text':lt,'reference_text':rt,'similarity':round(score,4),'exact':a==b}
+        item['candidate_id']=digest(item)[:24];report['candidates'].append(item)
+    for i,left in enumerate(current):
+        for right in current[i+1:]:add('turn',[left],[right],'current')
+        for h in history:
+            for right in h['rows']:add('turn',[left],[right],h['batch_id'])
+    def groups(rows):
+        out={}
+        for r in rows:out.setdefault(str(r['Session']),[]).append(r)
+        return [rs for rs in out.values() if len(rs)>1]
+    cg=groups(current)
+    for i,left in enumerate(cg):
+        for right in cg[i+1:]:add('session',left,right,'current')
+        for h in history:
+            for right in groups(h['rows']):add('session',left,right,h['batch_id'])
+    return report
+
+
+def check_novelty(bundle, semantic, report, issue):
+    if not report['active']:return
+    for error in report['errors']:issue('NOV01','',error)
+    if report['errors']:return
+    if report['history_scope']=='unavailable':
+        issue('NOV01','','历史资料未取得：仅完成本批内部查重，不能声称跨批次已去重',pending=True,blocking=False)
+    review=semantic.get('novelty_review') if isinstance(semantic,dict) else None
+    ids=row_ids(bundle);sessions=list(dict.fromkeys(str(r['Session']) for r in bundle['rows']))
+    batches=[h['batch_id'] for h in report['history_sources']]
+    def covers(value,wanted):
+        return isinstance(value,list) and all(isinstance(v,str) for v in value) and len(value)==len(wanted) and set(value)==set(wanted)
+    valid=(isinstance(review,dict) and review.get('comparison_hash')==digest(report)
+           and covers(review.get('reviewed_ids'),ids) and covers(review.get('reviewed_sessions'),sessions)
+           and covers(review.get('reviewed_history_batches'),batches))
+    if not valid:
+        issue('NOV02','','须逐Turn及整Session核对内容新颖性，并覆盖声明的全部历史批次',pending=True)
+    decisions=review.get('candidate_decisions',[]) if isinstance(review,dict) else []
+    if not isinstance(decisions,list):
+        issue('NOV02','','candidate_decisions须为数组');decisions=[]
+    by_id={d.get('candidate_id'):d for d in decisions if isinstance(d,dict) and isinstance(d.get('candidate_id'),str)}
+    if len(by_id)!=len(decisions) or set(by_id)-{c['candidate_id'] for c in report['candidates']}:
+        issue('NOV02','','查重候选判定重复、格式错误或引用了旧候选')
+    for c in report['candidates']:
+        d=by_id.get(c['candidate_id'],{});v=d.get('verdict')
+        reason=d.get('reason');auth=d.get('authorization')
+        if v=='authorized_reuse' and isinstance(reason,str) and reason.strip() and isinstance(auth,str) and auth.strip():
+            c['decision']={'verdict':v,'reason':reason,'authorization':auth};continue
+        if v=='distinct' and not c['exact'] and isinstance(reason,str) and reason.strip():
+            c['decision']={'verdict':v,'reason':reason};continue
+        c['decision']={'verdict':v or 'pending','reason':reason or ''}
+        message=('内容重复：完全相同的话术不能判为不同题' if c['exact'] else
+                 '发现内容重复' if v=='duplicate' else '查重候选须明确处理；授权复用须记录实际授权依据')
+        issue('NOV02',c['current_ids'][0],message,c,pending=v not in ('distinct','duplicate'))
 
 
 def schema_problems(value, schema, path='arguments'):
@@ -208,6 +343,7 @@ def shape_problems(bundle):
     for i, row in enumerate(bundle['rows']):
         if not isinstance(row, dict):
             bad.append(f'rows[{i}]须为对象'); continue
+        if not valid_identity(row):bad.append(f'rows[{i}]的Session或Turn无效')
         for key in row_fields(bundle)[2:]:
             if key in row and key not in ('ASR 必含词','考察维度','评测考点') and not isinstance(row[key], str):
                 bad.append(f'rows[{i}].{key}须为文本')
@@ -274,9 +410,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     for index, row in enumerate(rows):
         if not isinstance(row, dict) or any(k not in row for k in row_fields(bundle)):
             issue('STR01', str(index + 1), '缺少规定的10个字段'); continue
-        if (not isinstance(row['Session'], (str, int)) or isinstance(row['Session'], bool)
-                or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', str(row['Session']))
-                or not re.fullmatch(r'[1-9][0-9]*', str(row['Turn']))):
+        if not valid_identity(row):
             issue('STR01', str(index + 1), 'Session或Turn无效'); continue
         identity = row_id(row)
         if identity in by_id:
@@ -485,9 +619,11 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                     or finding.get('row_id') not in by_id or not finding.get('message') or not finding.get('evidence')):
                 issue('SEM01', '', '语义发现缺少有效规则、位置、原文／判定证据');continue
             issue(finding['rule'], finding['row_id'], finding['message'], finding['evidence'], pending=finding.get('status') == '待确认')
+    novelty = novelty_report(bundle)
+    check_novelty(bundle,semantic,novelty,issue)
     return {'dataset_hash': digest(bundle), 'rules_hash': rules_hash(), 'checked_rounds': len(rows), 'cases': len(cases),
             'positive_memory_tool_rounds': len(positive), 'covered_tools': sorted(covered),
-            'schema_version':bundle['schema_version'],'dimension_coverage':coverage,'dimension_balance':balance,
+            'schema_version':bundle['schema_version'],'dimension_coverage':coverage,'dimension_balance':balance,'novelty':novelty,
             'issues': issues, 'blocking': any(x['blocking'] for x in issues),
             'semantic_review_recorded': valid_semantic, 'synthetic': bool(bundle.get('synthetic'))}
 
@@ -536,9 +672,17 @@ def review_context(bundle, identity):
         if sid in deps:continue
         deps.add(sid);pending.extend(case_graph[sid] - deps)
     contexts = [r for sid in sorted(deps) for r in cases.get(sid, [])]
+    global_context=copy.deepcopy({k:v for k,v in bundle.items() if k not in ('rows','assertions')})
+    if isinstance(global_context.get('novelty'),dict):
+        history=global_context['novelty'].get('history')
+        if isinstance(history,list):
+            global_context['novelty']['history']=[
+                {'batch_id':h.get('batch_id'),'source':h.get('source',''),
+                 'turns':len(h['rows']) if isinstance(h.get('rows'),list) else 0,'content_hash':digest(h)}
+                for h in history if isinstance(h,dict)]
     return {'context':contexts,
             'assertions':{row_id(r):bundle.get('assertions',{}).get(row_id(r),{}) for r in contexts},
-            'global':{k:v for k,v in bundle.items() if k not in ('rows','assertions')}}
+            'global':global_context}
 
 
 def fingerprints(bundle):
@@ -597,6 +741,24 @@ def write_report(run, report, batch=None):
     for issue in report['issues']:
         vals=[issue['rule'],issue.get('row_id',''),issue.get('status','不通过'),issue['message']]
         lines.append('| '+' | '.join(str(v).replace('|','／').replace('\n','<br>') for v in vals)+' |')
+    novelty=report.get('novelty',{})
+    if novelty.get('active'):
+        lines+=['','## 内容查重范围','',
+                f"模式：{novelty.get('mode')}；历史范围：{novelty.get('history_scope')}。",
+                str(novelty.get('scope_note','')),
+                '历史资料只用于对照，不作为生成题库。文字相似度只是候选筛查，不是语义重复率。',
+                '| 历史批次 | 轮数 | 内容摘要 |','| --- | --- | --- |']
+        for h in novelty['history_sources']:
+            lines.append(f"| {h['batch_id']} | {h['turns']} | {h['content_hash']} |")
+        if not novelty['cross_batch_checked']:
+            lines+=['','本次没有历史数据对照；不能声称已完成跨批次去重。']
+        lines+=['','| 当前位置 | 对照位置 | 当前原文 | 对照原文 | 判定与理由 |',
+                '| --- | --- | --- | --- | --- |']
+        for c in novelty['candidates']:
+            d=c.get('decision',{})
+            vals=[','.join(c['current_ids']),c['reference_batch']+':'+','.join(c['reference_ids']),
+                  c['current_text'],c['reference_text'],str(d.get('verdict','pending'))+'；'+str(d.get('reason',''))]
+            lines.append('| '+' | '.join(str(v).replace('|','／').replace('\n','<br>') for v in vals)+' |')
     if report.get('dimension_coverage'):
         lines+=['','| 考察维度 | 覆盖Turn数 | 占总Turn比例 |','| --- | --- | --- |']
         for d,c in report['dimension_coverage'].items():lines.append(f"| {d} | {c['turns']} | {c['ratio']:.1%} |")
@@ -682,11 +844,19 @@ def submit_feedback(run, feedback):
         if not bad:
             valid=sum(e['result']=='pass' and e['fingerprint']==fingerprints(bundle).get(identity)
                       for identity,e in state['reviews'].items())
+            novelty=read_json(run/'check-report.json').get('novelty',{})
+            novelty_note=''
+            if novelty.get('active'):
+                names='、'.join(h['batch_id'] for h in novelty['history_sources'])
+                novelty_note=('内容查重范围：'+str(novelty.get('scope_note',''))+'；'+
+                              ('仅对照以下历史批次：'+names if novelty['cross_batch_checked'] else
+                               '跨批次未核验；仅有本批内部检查，不能声称跨批次已去重。')+'\n\n')
             (run/'final-report.md').write_text(
                 '# 数据集审核交付\n\n自动全量检查通过；当前人工抽检及修复回归全部通过。\n\n'
                 f"数据：{len(bundle['rows'])}轮；人工累计见过{len(state['ever_seen'])}轮；当前仍有效通过{valid}轮。\n\n"
                 f"数据摘要：`{state['dataset_hash']}`；规则摘要：`{rules_hash()}`。\n\n"
                 f"合成演示／测试运行：{state['synthetic']}。\n\n"
+                +novelty_note+
                 '抽检通过不等于全部语句已人工审核；实机条件仍按执行前置核验。\n',encoding='utf-8')
         return state
 
@@ -763,6 +933,10 @@ def review_html(run, token):
         snapshot=read_json(Path(run)/batch['rules_snapshot'])
         if digest(snapshot)!=batch['rules_hash']:raise LoopError('当前批次规则快照损坏')
         parts+=['<details><summary>本批生成与检查规则快照</summary><pre>'+esc(json.dumps(snapshot,ensure_ascii=False,indent=2))+'</pre></details>']
+    report=read_json(Path(run)/'check-report.json')
+    if report.get('novelty',{}).get('active'):
+        parts+=['<details><summary>内容查重范围及候选处理记录</summary><pre>'+
+                esc(json.dumps(report['novelty'],ensure_ascii=False,indent=2))+'</pre></details>']
     for identity in batch['regression_ids']+batch['new_ids']:
         row=mapping[identity];context=review_context(bundle,identity)
         if is_v2(bundle):

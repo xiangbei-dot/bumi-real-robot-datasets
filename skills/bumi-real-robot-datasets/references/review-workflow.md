@@ -11,6 +11,8 @@ python "<SKILL_DIR>/scripts/review_loop.py" check --run-dir runs/batch-a
 
 第一次检查会标记SEM01待确认。代理按`checking-guide.md`读取共享经验及全部Turn、上下文和关联材料，再填写`semantic-review.json`，不能只把模板改成完成。核对逐Turn维度／N/A与覆盖报告，不沿用v1同例同场景、前三维默认必评或主客观分列约束。填写当前数据／提示词／检查器／本批反馈摘要、实际复核者、全部已读ID及问题原文证据。
 
+v2初始化前还须写入真实的`novelty`模式、历史范围及私有快照。检查同时生成文字候选；按[内容新颖性](novelty.md)全量对照历史与本批，填写`novelty_review`及候选判定，查出的语义重复也进入findings。缺历史时保留限制说明，不宣称完成跨批次去重。此门禁完成后才允许sample。
+
 ```sh
 python "<SKILL_DIR>/scripts/review_loop.py" sample --run-dir runs/batch-a --semantic-review runs/batch-a/semantic-review.json
 python "<SKILL_DIR>/scripts/review_loop.py" serve --run-dir runs/batch-a

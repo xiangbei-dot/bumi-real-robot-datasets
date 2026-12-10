@@ -1,4 +1,4 @@
 interface:
   display_name: "真机评测数据集"
-  short_description: "按Turn生成多维度真机评测数据，检查N/A与覆盖，抽检修复并沉淀经验"
-  default_prompt: "用 $bumi-real-robot-datasets 按Turn生成数据集，选择考察维度并均衡覆盖，未选标N/A；全量检查后抽20轮供我核验，按反馈修复并沉淀通用规则。"
+  short_description: "按Turn生成全新真机评测数据，检查历史重复、N/A与覆盖，抽检修复并沉淀经验"
+  default_prompt: "用 $bumi-real-robot-datasets 按Turn生成全新数据集，选择考察维度并均衡覆盖，未选标N/A；历史只供查重，全量检查本批及历史重复后抽20轮供我核验，按反馈修复并沉淀通用规则。"
