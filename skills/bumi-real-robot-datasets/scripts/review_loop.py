@@ -22,6 +22,7 @@ import unicodedata
 from urllib.parse import parse_qs
 
 DIMENSIONS = ('感知理解', '工具调用', '回复质量', '语音表现', '动作交互')
+V3_DIMENSIONS = ('感知理解', '调用管理', '回复质量', '语音表现', '动作交互')
 FIELDS = ['Session', 'Turn', '一级场景', '二级场景', '对话文本', '难易程度',
           'ASR 必含词', '预期说话人', '考察维度', '评测考点']
 LEGACY_FIELDS = FIELDS[:8] + ['客观考点', '主观考点']
@@ -115,17 +116,32 @@ def row_ids(bundle):
 
 
 def is_v2(bundle):
-    return bundle.get('schema_version') == 2
+    """Dimension-scoped formats (v2 and newer); v1 remains historical."""
+    return bundle.get('schema_version') in (2, 3)
+
+
+def dimensions(bundle):
+    return V3_DIMENSIONS if bundle.get('schema_version') == 3 else DIMENSIONS
+
+
+def criteria_for(bundle, row):
+    if bundle.get('schema_version') == 3:
+        return {d: row.get(d+'考点') for d in V3_DIMENSIONS}
+    return row.get('评测考点', {})
 
 
 def row_fields(bundle):
+    if bundle.get('schema_version') == 3:
+        return FIELDS[:9] + [d+'考点' for d in V3_DIMENSIONS]
     return FIELDS if is_v2(bundle) else LEGACY_FIELDS
 
 
-def dimension_stats(rows):
-    counts={d:sum(d in r.get('考察维度',[]) for r in rows) for d in DIMENSIONS}
+def dimension_stats(rows, names=DIMENSIONS, mandatory_speech=False):
+    counts={d:sum(d in r.get('考察维度',[]) for r in rows) for d in names}
+    balanced=[d for d in names if not mandatory_speech or d!='语音表现']
     return ({d:{'turns':n,'ratio':n/len(rows)} for d,n in counts.items()},
-            {'spread':max(counts.values())-min(counts.values()),
+            {'spread':max(counts[d] for d in balanced)-min(counts[d] for d in balanced),
+             'dimensions':balanced,
              'missing':[d for d,n in counts.items() if not n]})
 
 
@@ -159,7 +175,7 @@ def novelty_report(bundle):
               'history_sources':[], 'cross_batch_checked':False, 'candidates':[], 'errors':[]}
     if not active:return report  # Preserve legacy v1 evidence; not a novelty certification.
     if not isinstance(meta,dict):
-        report['errors'].append('v2须声明novelty生成模式、历史对照范围和私有历史快照');return report
+        report['errors'].append('v2/v3须声明novelty生成模式、历史对照范围和私有历史快照');return report
     mode,scope,history = meta.get('mode'),meta.get('history_scope'),meta.get('history')
     report.update(mode=mode,history_scope=scope,scope_note=meta.get('scope_note',''))
     if mode not in ('new','revision','regression','asr_rewrite'):
@@ -345,7 +361,8 @@ def shape_problems(bundle):
             bad.append(f'rows[{i}]须为对象'); continue
         if not valid_identity(row):bad.append(f'rows[{i}]的Session或Turn无效')
         for key in row_fields(bundle)[2:]:
-            if key in row and key not in ('ASR 必含词','考察维度','评测考点') and not isinstance(row[key], str):
+            criterion_columns=[d+'考点' for d in V3_DIMENSIONS] if bundle.get('schema_version')==3 else []
+            if key in row and key not in ['ASR 必含词','考察维度','评测考点']+criterion_columns and not isinstance(row[key], str):
                 bad.append(f'rows[{i}].{key}须为文本')
         if is_v2(bundle):
             if '考察维度' in row and (not isinstance(row['考察维度'],list)
@@ -397,8 +414,8 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                        'message': message, 'evidence': evidence, 'blocking': blocking})
     if not isinstance(bundle, dict) or not isinstance(bundle.get('rows'), list) or not bundle['rows']:
         return {'blocking': True, 'issues': [{'rule': 'STR01', 'message': 'rows必须为非空数组', 'blocking': True}], 'checked_rounds': 0}
-    if type(bundle.get('schema_version')) is not int or bundle['schema_version'] not in (1,2):
-        return {'blocking':True,'issues':[{'rule':'STR01','message':'schema_version只支持1或2，新生成使用2','blocking':True}],'checked_rounds':len(bundle['rows'])}
+    if type(bundle.get('schema_version')) is not int or bundle['schema_version'] not in (1,2,3):
+        return {'blocking':True,'issues':[{'rule':'STR01','message':'schema_version只支持1、2或3，新生成使用3','blocking':True}],'checked_rounds':len(bundle['rows'])}
     malformed = shape_problems(bundle)
     if malformed:
         for message in malformed:issue('STR01', '', message)
@@ -409,7 +426,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     ids = []; by_id = {}; cases = {}; positions = {}
     for index, row in enumerate(rows):
         if not isinstance(row, dict) or any(k not in row for k in row_fields(bundle)):
-            issue('STR01', str(index + 1), '缺少规定的10个字段'); continue
+            issue('STR01', str(index + 1), '缺少规定字段：'+str(len(row_fields(bundle)))); continue
         if not valid_identity(row):
             issue('STR01', str(index + 1), 'Session或Turn无效'); continue
         identity = row_id(row)
@@ -440,18 +457,21 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
             if text.strip() and (not nums or nums != list(range(1, len(nums) + 1))):
                 issue('SCO01', identity, key + '须从1连续分条编号')
         if is_v2(bundle):
-            selected=row['考察维度'];criteria=row['评测考点']
-            if not selected or len(selected)!=len(set(selected)) or set(selected)-set(DIMENSIONS):
+            selected=row['考察维度'];criteria=criteria_for(bundle,row);names=dimensions(bundle)
+            if not selected or len(selected)!=len(set(selected)) or set(selected)-set(names):
                 issue('SCO02',identity,'考察维度须为至少一个有效且不重复的五维名称')
-            if set(criteria)!=set(DIMENSIONS):issue('SCO02',identity,'评测考点须明确包含五维，未选填N/A')
-            for d in DIMENSIONS:
+            if set(criteria)!=set(names):issue('SCO02',identity,'评测考点须明确包含五维，未选填N/A')
+            if bundle['schema_version']==3:
+                if '语音表现' not in selected:issue('SCO04',identity,'语音表现每轮必评，不能为N/A')
+                if '评测考点' in row:issue('SCO02',identity,'v3须用五列考点，不保留合并考点列')
+            for d in names:
                 points=criteria.get(d)
                 if d not in selected:
                     if points!='N/A':issue('SCO02',identity,'未选维度须为N/A且不得设置考点',d)
                 elif (not isinstance(points,list) or not points
                       or any(not isinstance(p,str) or not p.strip() or p.strip() in ('N/A','无法判定') for p in points)):
                     issue('SCO02',identity,'选中维度须有非空考点列表，不得填N/A',d)
-            if '客观考点' in row or '主观考点' in row:issue('SCO02',identity,'v2不再使用主观/客观考点列')
+            if '客观考点' in row or '主观考点' in row:issue('SCO02',identity,'v2/v3不再使用主观/客观考点列')
         member = req.get('member_speaker')
         if member and row['预期说话人'] not in (member, req.get('visitor_label', '未登记访客')):
             issue('HUM01', identity, '说话人与本批登记主体／访客不符')
@@ -514,12 +534,13 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         memories = assertion.get('memory', []); calls = assertion.get('tools', [])
         if not isinstance(memories, list) or not isinstance(calls, list):issue('SCO01', identity, 'memory/tools须为数组');continue
         if is_v2(bundle):
-            tool_selected='工具调用' in row['考察维度']
+            call_dimension='调用管理' if bundle['schema_version']==3 else '工具调用'
+            tool_selected=call_dimension in row['考察维度']
             has_assertions=bool(memories or calls or assertion.get('forbidden_tools'))
             if tool_selected and not has_assertions:
-                issue('SCO01',identity,'工具调用考点尚未映射到真实工具/内部记忆/禁调断言',pending=True)
+                issue('SCO01',identity,call_dimension+'考点尚未映射到真实工具/内部记忆/禁调断言',pending=True)
             if has_assertions and not tool_selected:
-                issue('SCO02',identity,'未选工具调用维度，不得设置工具或记忆评分断言')
+                issue('SCO02',identity,'未选'+call_dimension+'维度，不得设置工具或记忆评分断言')
         if memories and row['一级场景'] != req.get('memory_scenario', '个性化记忆'):
             issue('CAT01', identity, '长期／短期记忆专项须归记忆场景')
         for memory in memories:
@@ -586,7 +607,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         missing = {k for k,v in tools.items() if isinstance(v, dict) and v.get('entry') == 'voice'} - covered
         if missing:issue('TOL01', '', '存在未覆盖的普通语音工具', sorted(missing))
 
-    coverage,balance=dimension_stats(list(by_id.values())) if is_v2(bundle) and by_id else ({},{})
+    coverage,balance=dimension_stats(list(by_id.values()),dimensions(bundle),bundle['schema_version']==3) if is_v2(bundle) and by_id else ({},{})
     if coverage:
         spread=req.get('max_dimension_spread')
         if spread is not None:
@@ -595,7 +616,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         targets=req.get('dimension_targets')
         tolerance=req.get('dimension_tolerance',0)
         if targets is not None:
-            if (not isinstance(targets,dict) or not targets or set(targets)-set(DIMENSIONS)
+            if (not isinstance(targets,dict) or not targets or set(targets)-set(dimensions(bundle))
                     or any(type(n) is not int or not 0<=n<=len(rows) for n in targets.values())
                     or type(tolerance) is not int or tolerance<0):
                 issue('SCO03','','维度目标须为有效维度到Turn数的映射，容差为非负整数')
@@ -769,7 +790,7 @@ def write_report(run, report, batch=None):
         lines+=['','| 考察维度 | 覆盖Turn数 | 占总Turn比例 |','| --- | --- | --- |']
         for d,c in report['dimension_coverage'].items():lines.append(f"| {d} | {c['turns']} | {c['ratio']:.1%} |")
         lines+=['','多选维度分别计数，比例总和可超过100%。',
-                f"最大覆盖差距：{report['dimension_balance']['spread']}；未覆盖维度："+('、'.join(report['dimension_balance']['missing']) or '无'),
+                f"参与均衡比较：{'、'.join(report['dimension_balance']['dimensions'])}；最大覆盖差距：{report['dimension_balance']['spread']}；未覆盖维度："+('、'.join(report['dimension_balance']['missing']) or '无'),
                 '未指定硬阈值时，均衡性结合本批条件逐轮语义复核，不自行发明容差。']
     if batch:lines+=['',f"本轮合计{len(batch['new_ids'])+len(batch['regression_ids'])}个Turn：修复复核{len(batch['regression_ids'])}个，新样本{len(batch['new_ids'])}个；共用{batch.get('sample_limit',20)}个名额。",
                       '本批未抽到的标签（不等于全量数据未覆盖）：'+('、'.join(batch.get('unrepresented_tags',[])) or '无'),
@@ -789,7 +810,8 @@ def write_final_report(run, state, bundle, recheck_only=False):
         novelty_note=('内容查重范围：'+str(novelty.get('scope_note',''))+'；'+
                       ('仅对照以下历史批次：'+names if novelty['cross_batch_checked'] else
                        '跨批次未核验；仅有本批内部检查，不能声称跨批次已去重。')+'\n\n')
-    conclusion=('自动全量检查通过；全部条目已有历史人工通过，本次仅代理重审，未新增人工覆盖。' if recheck_only else
+    conclusion=('自动全量检查通过；按用户明确要求跳过人工抽检，本版本没有新增人工通过记录。' if state.get('human_review_waiver') else
+                '自动全量检查通过；全部条目已有历史人工通过，本次仅代理重审，未新增人工覆盖。' if recheck_only else
                 '自动全量检查通过；当前人工抽检及修复回归全部通过。')
     (run/'final-report.md').write_text(
         '# 数据集审核交付\n\n'+conclusion+'\n\n'
@@ -798,6 +820,32 @@ def write_final_report(run, state, bundle, recheck_only=False):
         f"数据摘要：`{state['dataset_hash']}`；规则摘要：`{rules_hash()}`。\n\n"
         f"合成演示／测试运行：{state['synthetic']}。\n\n"+novelty_note+
         '抽检通过不等于全部语句已人工审核；实机条件仍按执行前置核验。\n',encoding='utf-8')
+
+
+def finalize_without_review(run, semantic, authorization):
+    """Explicit user waiver skips sampling, never static/semantic validation."""
+    if not isinstance(authorization,str) or not authorization.strip():
+        raise LoopError('跳过人工抽检须记录用户明确要求')
+    with run_lock(run) as run:
+        state,bundle=load_run(run)
+        if state['stage']!='checking' or failed_review_ids(state,row_ids(bundle)):
+            raise LoopError('仅可在checking阶段完成；已提交失败须先修复，不能跳过')
+        snapshot=rules_snapshot();snapshot_hash=digest(snapshot)
+        report=check_bundle(bundle,semantic,state['batch_rules'])
+        write_json(run/'check-report.json',report);write_report(run,report)
+        if report['blocking'] or not (snapshot_hash==report['rules_hash']==rules_hash()):
+            raise LoopError('全量检查或当前语义复核尚未通过，不能完成')
+        snapshot_path=f'rule-snapshots/{snapshot_hash}.json'
+        if (run/snapshot_path).exists() and digest(read_json(run/snapshot_path))!=snapshot_hash:
+            raise LoopError('规则快照已被修改')
+        write_json(run/snapshot_path,snapshot)
+        write_json(run/'semantic-reviews'/f'v{state["version"]:03d}.json',semantic)
+        state['human_review_waiver']={'authorization':authorization.strip(), 'version':state['version'],
+            'dataset_hash':state['dataset_hash'],'rules_hash':snapshot_hash,'rules_snapshot':snapshot_path,
+            'human_feedback_added':False,'report_hash':digest(report)}
+        state.update(stage='completed',pending_batch=None,regression=[])
+        write_json(run/'state.json',state);write_final_report(run,state,bundle)
+        return {'stage':'completed','human_review_skipped':True,'version':state['version']}
 
 
 def sample_run(run, semantic):
@@ -979,8 +1027,8 @@ def review_html(run, token):
         row=mapping[identity];context=review_context(bundle,identity)
         if is_v2(bundle):
             criterion_html='<p>考察维度：'+esc('、'.join(row['考察维度']))+'</p><strong>评测考点</strong>'
-            for d in DIMENSIONS:
-                points=row['评测考点'][d]
+            for d in dimensions(bundle):
+                points=criteria_for(bundle,row)[d]
                 criterion_html+=('<p>'+esc(d)+'：N/A</p>' if points=='N/A' else
                                  '<p><strong>'+esc(d)+'</strong></p><ol>'+''.join('<li>'+esc(p)+'</li>' for p in points)+'</ol>')
         else:
@@ -1063,12 +1111,13 @@ def serve_review(run, port=0):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command',choices=['init','check','semantic-template','sample','submit','revise','refresh','status','serve'])
+    parser.add_argument('command',choices=['init','check','semantic-template','sample','submit','revise','refresh','status','serve','finalize'])
     parser.add_argument('--run-dir',required=True,type=Path)
     parser.add_argument('--bundle',type=Path);parser.add_argument('--semantic-review',type=Path)
     parser.add_argument('--feedback',type=Path);parser.add_argument('--resolution',type=Path)
     parser.add_argument('--port',type=int,default=0)
     parser.add_argument('--reason')
+    parser.add_argument('--skip-human-review',action='store_true')
     args=parser.parse_args()
     try:
         if args.command=='init':
@@ -1076,6 +1125,9 @@ def main():
             result=init_run(args.run_dir,read_json(args.bundle))
         elif args.command=='status':result=status(args.run_dir)
         elif args.command=='refresh':result=refresh_run(args.run_dir,args.reason)
+        elif args.command=='finalize':
+            if not args.skip_human_review:raise LoopError('finalize需要显式--skip-human-review及用户要求--reason')
+            result=finalize_without_review(args.run_dir,read_json(args.semantic_review) if args.semantic_review else None,args.reason)
         elif args.command=='serve':serve_review(args.run_dir,args.port);return
         elif args.command=='submit':
             if not args.feedback:raise LoopError('submit需要--feedback')

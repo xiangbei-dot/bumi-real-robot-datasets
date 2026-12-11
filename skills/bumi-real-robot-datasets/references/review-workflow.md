@@ -9,9 +9,9 @@ python "<SKILL_DIR>/scripts/review_loop.py" init --bundle input.json --run-dir r
 python "<SKILL_DIR>/scripts/review_loop.py" check --run-dir runs/batch-a
 ```
 
-第一次检查会标记SEM01待确认。代理按`checking-guide.md`读取共享经验及全部Turn、上下文和关联材料，再填写`semantic-review.json`，不能只把模板改成完成。核对逐Turn维度／N/A与覆盖报告，不沿用v1同例同场景、前三维默认必评或主客观分列约束。填写当前数据／提示词／检查器／本批反馈摘要、实际复核者、全部已读ID及问题原文证据。
+第一次检查会标记SEM01待确认。代理按`checking-guide.md`读取共享经验及全部Turn、上下文和关联材料，再填写`semantic-review.json`，不能只把模板改成完成。核对逐Turn五列考点／维度／N/A与覆盖报告，不沿用v1同例同场景、前三维默认必评或主客观分列约束。填写当前数据／提示词／检查器／本批反馈摘要、实际复核者、全部已读ID及问题原文证据。
 
-v2初始化前还须写入真实的`novelty`模式、历史范围及私有快照。检查同时生成文字候选；按[内容新颖性](novelty.md)全量对照历史与本批，填写`novelty_review`及候选判定，查出的语义重复也进入findings。缺历史时保留限制说明，不宣称完成跨批次去重。此门禁完成后才允许sample。
+v2/v3初始化前还须写入真实的`novelty`模式、历史范围及私有快照。检查同时生成文字候选；按[内容新颖性](novelty.md)全量对照历史与本批，填写`novelty_review`及候选判定，查出的语义重复也进入findings。缺历史时保留限制说明，不宣称完成跨批次去重。此门禁完成后才允许sample。
 
 ```sh
 python "<SKILL_DIR>/scripts/review_loop.py" sample --run-dir runs/batch-a --semantic-review runs/batch-a/semantic-review.json
@@ -74,3 +74,13 @@ python "<SKILL_DIR>/scripts/review_loop.py" refresh --run-dir runs/batch-a --rea
 飞书继续保留“数据集”和“规则字典”，不增加机器人打分列。代理把当前授权表格读成bundle，保留样式并核对版本；人工页面是本地审核入口。若改用飞书批注收集反馈，代理必须在用户明确完成本批后，把实际人工意见转换为相同反馈格式，不能因无批注自行提交。
 
 脚本不实现飞书登录／持续事件订阅，也不提供后台模型服务。宿主会话中断后可查看`status`恢复；恢复已存在批次不重新抽样。
+
+## 用户明确跳过本次抽检
+
+仅在用户明确要求不抽检时使用，不能替用户默认跳过。仍须全量确定性检查和绑定当前规则的逐轮语义复核，已有失败先修复。新格式修订可建新运行目录保留旧审核证据，不能把旧人工通过复制成新版本通过。
+
+```sh
+python "<SKILL_DIR>/scripts/review_loop.py" finalize --run-dir runs/batch-a --semantic-review runs/batch-a/semantic-review.json --skip-human-review --reason "用户明确要求本次不抽检的原意"
+```
+
+只在checking且无遗留已提交失败时完成，保存用户依据、规则快照及检查记录，报告“跳过人工抽检”，不生成抽样批次或人工通过。
