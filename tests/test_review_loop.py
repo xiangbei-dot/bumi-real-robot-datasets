@@ -130,10 +130,10 @@ class ReviewLoopTests(unittest.TestCase):
         state = loop.status(self.run)
         second = loop.sample_run(self.run, semantic(revised, state['batch_rules']))
         self.assertFalse(set(first['new_ids']) & set(second['new_ids']))
-        self.assertEqual(len(second['new_ids']), 20)
+        self.assertEqual(len(second['new_ids']), 19)
         self.assertIn(bad, second['regression_ids'])
 
-    def test_changed_previously_passed_context_is_invalidated(self):
+    def test_changed_previously_passed_context_is_preserved_not_resampled(self):
         data = bundle(30)
         data['rows'][1]['Session'] = '1'
         data['rows'][1]['Turn'] = 2
@@ -148,7 +148,8 @@ class ReviewLoopTests(unittest.TestCase):
         st = loop.status(self.run)
         second = loop.sample_run(self.run, semantic(revised, st['batch_rules']))
         for identity in set(first['new_ids']) & {'1/1', '1/2'}:
-            self.assertIn(identity, second['regression_ids'])
+            if identity == bad:self.assertIn(identity, second['regression_ids'])
+            else:self.assertNotIn(identity, second['regression_ids']+second['new_ids'])
 
     def test_remaining_less_than_twenty_and_exhausted_pool(self):
         data = bundle(3)
@@ -235,8 +236,8 @@ class ReviewLoopTests(unittest.TestCase):
             self.assertEqual(reopened['stage'],'checking')
             self.assertEqual((self.run/'batches'/f"{first['id']}.json").read_bytes(),old)
             second=loop.sample_run(self.run,semantic(bundle(3)))
-            self.assertEqual(second['new_ids'],[])
-            self.assertEqual(set(second['regression_ids']),set(first['new_ids']))
+            self.assertEqual(set(second['new_ids']),set(first['new_ids']))
+            self.assertEqual(second['regression_ids'],[])
             self.assertEqual(loop.submit_feedback(self.run,self.feedback(second))['stage'],'completed')
 
     def test_short_term_specialty_cannot_read_evicted_source(self):
@@ -280,7 +281,7 @@ class ReviewLoopTests(unittest.TestCase):
     def test_review_page_shows_cross_case_sources_and_old_assertions(self):
         b=bundle(2);b['assertions']={'2/1':{'depends_on':['1/1']}}
         first=self.start(b)
-        loop.submit_feedback(self.run,self.feedback(first,['1/1']))
+        loop.submit_feedback(self.run,self.feedback(first,['2/1']))
         b['rows'][0]['对话文本']='跨用例的新来源话术。'
         b['rows'][0]['ASR 必含词']=['来源话术']
         b['assertions']['2/1']['condition']='这是新增的关联条件'
@@ -375,7 +376,7 @@ class ReviewLoopTests(unittest.TestCase):
             loop.write_json(learned,[duplicate])
             with self.assertRaises(loop.LoopError):loop.rulebook()
 
-    def test_learning_during_revision_invalidates_all_previously_seen_items(self):
+    def test_learning_during_revision_keeps_only_actual_failures_for_recheck(self):
         first=self.start()
         bad=first['new_ids'][0]
         loop.submit_feedback(self.run,self.feedback(first,[bad]))
@@ -387,7 +388,7 @@ class ReviewLoopTests(unittest.TestCase):
         snapshot=loop.rules_snapshot();snapshot['instructions']['synthetic-version']='new-prompt-and-learned-rules'
         with patch.object(loop,'rules_snapshot',return_value=snapshot):
             state=loop.revise_run(self.run,revised,resolution)
-            self.assertTrue(set(first['new_ids'])<=set(state['regression']))
+            self.assertEqual(state['regression'],[bad])
             second=loop.sample_run(self.run,semantic(revised,state['batch_rules']))
             self.assertFalse(set(first['new_ids'])&set(second['new_ids']))
 

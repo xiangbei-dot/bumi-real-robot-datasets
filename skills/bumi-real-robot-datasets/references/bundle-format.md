@@ -105,7 +105,7 @@ kind支持long_read／long_write／long_update／long_delete／short_read／shor
 
 短期专项的告知与回查须在同一用例且仍处于已确认的滚动窗口内；确定超窗时不能按短期可取回设计。
 
-`depends_on`可列其他轮次ID，须存在且无循环。整例上下文、用例全部轮次的传递依赖及全局需求／清单／预置进入人工通过摘要；修改会使关联通过失效。隐含依赖需由语义复核补全。
+`depends_on`可列其他轮次ID，须存在且无循环。整例上下文、传递依赖及全局需求／清单／预置进入人工记录的内容摘要，用于前后对照和来源追溯。修改后由代理全量复核，不把历史人工通过改成新版本的通过，也不自动将通过项重新抽检。隐含依赖需由语义复核补全。
 
 语义复核必须使用脚本输出的模板：完成后status=completed，填写reviewer、当前全部reviewed_ids。每项finding包含rule（质量规则ID）、row_id、message、evidence，待确认项status=待确认。三个摘要任何一个变化都须重新复核；模板默认pending，不能当作检查通过结果。
 

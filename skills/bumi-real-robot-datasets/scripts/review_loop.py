@@ -709,6 +709,12 @@ def status(run):
     with run_lock(run):return load_run(run)[0]
 
 
+def failed_review_ids(state, ids):
+    """Only explicit outstanding failures return to human review; passes stay closed."""
+    return [identity for identity in ids
+            if state['reviews'].get(identity, {}).get('result') == 'fail']
+
+
 def sample_tags(bundle, identity):
     r=next(r for r in bundle['rows'] if row_id(r)==identity)
     a=bundle.get('assertions',{}).get(identity,{})
@@ -722,11 +728,11 @@ def sample_tags(bundle, identity):
     return tags
 
 
-def stratified_sample(bundle, pool, size, cycle):
+def stratified_sample(bundle, pool, size, cycle, covered_ids=()):
     rng = random.Random(str(bundle['requirements'].get('seed', 0)) + ':' + str(cycle))
     candidates = list(pool);rng.shuffle(candidates)
     tags = {identity:sample_tags(bundle,identity) for identity in candidates}
-    chosen=[];covered=set()
+    chosen=[];covered=set().union(*(sample_tags(bundle,identity) for identity in covered_ids))
     while candidates and len(chosen)<size:
         best=max(candidates,key=lambda x:len(tags[x]-covered))
         chosen.append(best);covered |= tags[best];candidates.remove(best)
@@ -765,16 +771,42 @@ def write_report(run, report, batch=None):
         lines+=['','多选维度分别计数，比例总和可超过100%。',
                 f"最大覆盖差距：{report['dimension_balance']['spread']}；未覆盖维度："+('、'.join(report['dimension_balance']['missing']) or '无'),
                 '未指定硬阈值时，均衡性结合本批条件逐轮语义复核，不自行发明容差。']
-    if batch:lines+=['',f"人工抽样：{len(batch['new_ids'])}条新样本；另有{len(batch['regression_ids'])}条变更／修复回归。",
+    if batch:lines+=['',f"本轮合计{len(batch['new_ids'])+len(batch['regression_ids'])}个Turn：修复复核{len(batch['regression_ids'])}个，新样本{len(batch['new_ids'])}个；共用{batch.get('sample_limit',20)}个名额。",
                       '本批未抽到的标签（不等于全量数据未覆盖）：'+('、'.join(batch.get('unrepresented_tags',[])) or '无'),
                       '本轮需显式提交全部待审项。没有评论不代表通过。']
     (Path(run)/'check-report.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')
 
 
+def write_final_report(run, state, bundle, recheck_only=False):
+    current_fps=fingerprints(bundle)
+    valid=sum(e['result']=='pass' and e['fingerprint']==current_fps.get(identity)
+              for identity,e in state['reviews'].items())
+    passed=sum(e['result']=='pass' for e in state['reviews'].values())
+    novelty=read_json(run/'check-report.json').get('novelty',{})
+    novelty_note=''
+    if novelty.get('active'):
+        names='、'.join(h['batch_id'] for h in novelty['history_sources'])
+        novelty_note=('内容查重范围：'+str(novelty.get('scope_note',''))+'；'+
+                      ('仅对照以下历史批次：'+names if novelty['cross_batch_checked'] else
+                       '跨批次未核验；仅有本批内部检查，不能声称跨批次已去重。')+'\n\n')
+    conclusion=('自动全量检查通过；全部条目已有历史人工通过，本次仅代理重审，未新增人工覆盖。' if recheck_only else
+                '自动全量检查通过；当前人工抽检及修复回归全部通过。')
+    (run/'final-report.md').write_text(
+        '# 数据集审核交付\n\n'+conclusion+'\n\n'
+        f"数据：{len(bundle['rows'])}轮；实际提交核验{len(state['reviews'])}轮；最近人工结论通过{passed}轮，其中直接核验当前内容{valid}轮。\n\n"
+        '历史通过记录不改写，按用户策略不再次抽检；内容变化不冒充人工已重评。历史展示数不等于实际人工覆盖数。\n\n'
+        f"数据摘要：`{state['dataset_hash']}`；规则摘要：`{rules_hash()}`。\n\n"
+        f"合成演示／测试运行：{state['synthetic']}。\n\n"+novelty_note+
+        '抽检通过不等于全部语句已人工审核；实机条件仍按执行前置核验。\n',encoding='utf-8')
+
+
 def sample_run(run, semantic):
     with run_lock(run) as run:
         state,bundle=load_run(run)
-        if state['stage']=='awaiting_review':return read_json(run/'batches'/f"{state['pending_batch']}.json")
+        if state['stage']=='awaiting_review':
+            pending=read_json(run/'batches'/f"{state['pending_batch']}.json")
+            if pending['rules_hash']!=rules_hash():raise LoopError('规则已更新，先refresh保留旧批次并重新全量复核')
+            return pending
         if state['stage']!='checking':raise LoopError('先处理人工反馈并revise；已完成的运行不重新抽样')
         snapshot=rules_snapshot();snapshot_hash=digest(snapshot)
         report=check_bundle(bundle,semantic,state['batch_rules'])
@@ -787,15 +819,35 @@ def sample_run(run, semantic):
         ids=row_ids(bundle);size=bundle['requirements'].get('sample_size',20)
         if type(size) is not int or not 1<=size<=200:raise LoopError('sample_size须为1—200，默认20')
         number=len(state['batches'])+1;identity=f'batch-{number:03d}'
-        pool=[x for x in ids if x not in state['ever_seen']]
-        fresh=stratified_sample(bundle,pool,size,number)
-        regression=[x for x in ids if x in state['regression']]
-        if not fresh and not regression:raise LoopError('无可审核条目；不能在缺少本轮人工提交时自动完成')
+        failed=failed_review_ids(state,ids)
+        regression=failed[:size]
+        # Displayed but superseded, unsubmitted items have no human verdict.
+        pool=[x for x in ids if x not in state['reviews']]
+        fresh=stratified_sample(bundle,pool,size-len(regression),number,regression)
+        if not fresh and not regression:
+            if not all(state['reviews'].get(x,{}).get('result')=='pass' for x in ids):
+                raise LoopError('无可审核条目且缺少完整历史人工结论，不能自动完成')
+            snapshot_path=f'rule-snapshots/{snapshot_hash}.json'
+            if (run/snapshot_path).exists():
+                if digest(read_json(run/snapshot_path))!=snapshot_hash:raise LoopError('历史规则快照已被修改')
+            else:write_json(run/snapshot_path,snapshot)
+            write_json(run/'semantic-reviews'/f'v{state["version"]:03d}.json',semantic)
+            state.setdefault('agent_rechecks',[]).append({
+                'version':state['version'],'dataset_hash':state['dataset_hash'],
+                'rules_hash':snapshot_hash,'rules_snapshot':snapshot_path,
+                'report_hash':digest(report),'human_feedback_added':False})
+            state.update(stage='completed',pending_batch=None,regression=[])
+            write_json(run/'state.json',state)
+            write_final_report(run,state,bundle,recheck_only=True)
+            return {'stage':'completed','human_review_required':False,'version':state['version']}
         fps=fingerprints(bundle)
         batch={'id':identity,'version':state['version'],'dataset_hash':state['dataset_hash'],
                'rules_hash':snapshot_hash,'rules_snapshot':f'rule-snapshots/{snapshot_hash}.json',
                'batch_rules_hash':digest(state['batch_rules']),
                'new_ids':fresh,'regression_ids':regression,
+                'deferred_regression_ids':failed[size:], 'sample_limit':size,
+                'sample_policy':'total-cap-failed-first-v1',
+                'review_round':1+sum((run/'feedback'/f'{b}.json').exists() for b in state['batches']),
                'fingerprints':{x:fps[x] for x in fresh+regression},
                'report_hash':digest(report),'synthetic':state['synthetic']}
         all_tags=set().union(*(sample_tags(bundle,x) for x in ids))
@@ -838,26 +890,12 @@ def submit_feedback(run, feedback):
             state['reviews'][entry['id']]={**entry,'fingerprint':batch['fingerprints'][entry['id']],
                                           'reviewer':feedback['reviewer'],'batch_id':batch['id']}
         bad=[e['id'] for e in entries if e['result']=='fail']
-        state['stage']='needs_revision' if bad else 'completed'
-        state['regression']=bad;state['pending_batch']=None
+        remaining=failed_review_ids(state,row_ids(bundle))
+        state['stage']='needs_revision' if bad else 'checking' if remaining else 'completed'
+        state['regression']=remaining;state['pending_batch']=None
         write_json(run/'state.json',state)
-        if not bad:
-            valid=sum(e['result']=='pass' and e['fingerprint']==fingerprints(bundle).get(identity)
-                      for identity,e in state['reviews'].items())
-            novelty=read_json(run/'check-report.json').get('novelty',{})
-            novelty_note=''
-            if novelty.get('active'):
-                names='、'.join(h['batch_id'] for h in novelty['history_sources'])
-                novelty_note=('内容查重范围：'+str(novelty.get('scope_note',''))+'；'+
-                              ('仅对照以下历史批次：'+names if novelty['cross_batch_checked'] else
-                               '跨批次未核验；仅有本批内部检查，不能声称跨批次已去重。')+'\n\n')
-            (run/'final-report.md').write_text(
-                '# 数据集审核交付\n\n自动全量检查通过；当前人工抽检及修复回归全部通过。\n\n'
-                f"数据：{len(bundle['rows'])}轮；人工累计见过{len(state['ever_seen'])}轮；当前仍有效通过{valid}轮。\n\n"
-                f"数据摘要：`{state['dataset_hash']}`；规则摘要：`{rules_hash()}`。\n\n"
-                f"合成演示／测试运行：{state['synthetic']}。\n\n"
-                +novelty_note+
-                '抽检通过不等于全部语句已人工审核；实机条件仍按执行前置核验。\n',encoding='utf-8')
+        if state['stage']=='completed':
+            write_final_report(run,state,bundle)
         return state
 
 
@@ -878,13 +916,7 @@ def revise_run(run, bundle, resolution=None):
                 raise LoopError('新增检查规则须有描述及人工反馈依据')
             write_json(run/'resolutions'/f"{state['batches'][-1]}.json",resolution)
             state['batch_rules'] += [{'source_batch':state['batches'][-1],**r} for r in resolution['rules']]
-        fps=fingerprints(bundle)
-        changed=[identity for identity,entry in state['reviews'].items() if entry['fingerprint']!=fps.get(identity)]
-        state['regression']=list(dict.fromkeys(state['regression']+changed))
-        if state['batches']:
-            prior_batch=read_json(run/'batches'/f"{state['batches'][-1]}.json")
-            if prior_batch['rules_hash']!=rules_hash():
-                state['regression']=list(dict.fromkeys(state['regression']+state['ever_seen']))
+        state['regression']=failed_review_ids(state,row_ids(bundle))
         state['version']+=1;state['dataset_hash']=digest(bundle);state['stage']='checking'
         write_json(run/'versions'/f"v{state['version']:03d}.bundle.json",bundle)
         write_json(run/'state.json',state)
@@ -901,10 +933,16 @@ def refresh_run(run, reason):
         if not previous or previous['rules_hash']==rules_hash():
             raise LoopError('规则未变化；正常反馈修订使用revise，不重新抽掉当前批次')
         if state['stage']=='needs_revision':raise LoopError('已有人工问题需先通过revise全量排查，不能用refresh跳过')
+        final=run/'final-report.md'
+        if final.exists():
+            archive=run/'final-reports'/f'before-refresh-v{state["version"]:03d}.md'
+            archive.parent.mkdir(parents=True,exist_ok=True)
+            if archive.exists() and archive.read_bytes()!=final.read_bytes():raise LoopError('旧交付报告归档冲突，不能覆盖')
+            if not archive.exists():archive.write_bytes(final.read_bytes())
         refreshes=state.setdefault('refreshes',[])
         refreshes.append({'reason':reason,'superseded_batch':state['pending_batch'],
                           'old_rules_hash':previous['rules_hash'],'new_rules_hash':rules_hash()})
-        state['regression']=list(dict.fromkeys(state['regression']+state['ever_seen']))
+        state['regression']=failed_review_ids(state,row_ids(bundle))
         state['pending_batch']=None;state['stage']='checking';state['version']+=1
         write_json(run/'versions'/f"v{state['version']:03d}.bundle.json",bundle)
         write_json(run/'refreshes'/f"refresh-{len(refreshes):03d}.json",refreshes[-1])
@@ -923,7 +961,7 @@ def review_html(run, token):
     esc=lambda x:html.escape(str(x),quote=True)
     parts=['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">',
            '<title>真机数据集人工抽检</title><style>body{font:16px/1.6 system-ui;max-width:1000px;margin:32px auto;padding:0 16px;color:#17202a}article{border:1px solid #ccd1d1;padding:20px;margin:20px 0;border-radius:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere}textarea{width:95%;min-height:70px}select,input,button{font:inherit;padding:8px}small{color:#566573}summary{cursor:pointer}</style>',
-           '<h1>人工抽检</h1>',f'<p>第{len(state["batches"])}批：新样本{len(batch["new_ids"])}条，另有修复／变更回归{len(batch["regression_ids"])}条。</p>',
+           '<h1>人工抽检</h1>',f'<p>第{batch.get("review_round",len(state["batches"]))}轮，共{len(batch["new_ids"])+len(batch["regression_ids"])}个Turn：修复复核{len(batch["regression_ids"])}个，新抽检{len(batch["new_ids"])}个。</p>',
            '<p>按话术轮数核验。展开可看整用例用户话术、预置及结构化考点；没有机器人实际回答时，检查数据设计。每项都明确选择后提交。</p>',
            '<form method="post" action="/submit">',f'<input type="hidden" name="token" value="{esc(token)}">',
            f'<input type="hidden" name="batch_id" value="{esc(batch["id"])}">',
@@ -1011,7 +1049,10 @@ def serve_review(run, port=0):
                 result=submit_feedback(run,feedback)
             except (LoopError,ValueError,KeyError,TypeError) as exc:return self.send(400,'<p>'+html.escape(str(exc))+'</p><p>返回上一页补齐后提交。</p>')
             self.server.review_submitted=True
-            self.send(200,'<p>本批已提交。'+('抽检通过，当前版本已完成。' if result['stage']=='completed' else '已记录问题，等待代理全量同类修复与下一批抽检。')+'</p>')
+            message=('抽检通过，当前版本已完成。' if result['stage']=='completed' else
+                     '本轮通过，仍有待复核条目，等待代理准备下一轮。' if result['stage']=='checking' else
+                     '已记录问题，等待代理全量同类修复与下一批抽检。')
+            self.send(200,'<p>本批已提交。'+message+'</p>')
     class Server(http.server.HTTPServer):allow_reuse_address=True
     with Server(('127.0.0.1',port),Handler) as server:
         server.timeout=1;server.review_submitted=False
