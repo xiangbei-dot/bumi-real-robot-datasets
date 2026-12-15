@@ -41,6 +41,11 @@ def bundle(n=45):
 def semantic(b, rules=None):
     result = loop.semantic_template(b, rules or [])
     result.update(status='completed', reviewer='synthetic-tests', reviewed_ids=loop.row_ids(b))
+    if b.get('schema_version')==3:
+        # Synthetic fixtures only. Production requires actual per-turn evidence.
+        result['turn_reviews']={loop.row_id(r):dict(intent='合成',branch='正常',context='合成条件',
+            evidence=r['对话文本'],criteria='合成核验',safety=[x['category'] for x in b['assertions'].get(loop.row_id(r),{}).get('safety',[])])
+            for r in b['rows']}
     if 'novelty_review' in result:
         n=result['novelty_review']
         n.update(reviewed_ids=loop.row_ids(b),

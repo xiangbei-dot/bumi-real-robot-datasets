@@ -1,4 +1,4 @@
 interface:
   display_name: "真机评测数据集"
-  short_description: "按Turn生成全新真机评测数据，检查历史重复、N/A与覆盖，抽检修复并沉淀经验"
-  default_prompt: "用 $bumi-real-robot-datasets 按Turn生成全新数据集，使用14字段和五列考点，调用管理含记忆；语音每轮必评，其他维度未选N/A；回复质量选准确/需求/表达重点，语音和动作按现场观察严重度评分；历史只供查重，全量检查后每轮合计抽20个Turn，先复核尚未通过的修复项，再补新样本，已人工通过项不再抽检；按反馈全表修复并沉淀通用规则。"
+  short_description: "生成或检查真机语音评测集，追溯考点、记忆和工具，抽检并修复同类问题"
+  default_prompt: "用 $bumi-real-robot-datasets 按本批要求生成全新真机评测集，完成全量质检和历史对照后，给我检查报告及首批 20 个 Turn 的审核页。"

@@ -5,6 +5,7 @@ The host agent generates text, conducts semantic review and repairs similar
 defects. This program never calls a robot or a model and never publishes data.
 """
 import argparse
+import importlib.util
 import contextlib
 import copy
 import difflib
@@ -20,6 +21,10 @@ import secrets
 import tempfile
 import unicodedata
 from urllib.parse import parse_qs
+
+_spec = importlib.util.spec_from_file_location('bumi_quality', Path(__file__).with_name('quality.py'))
+quality = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(quality)
 
 DIMENSIONS = ('感知理解', '工具调用', '回复质量', '语音表现', '动作交互')
 V3_DIMENSIONS = ('感知理解', '调用管理', '回复质量', '语音表现', '动作交互')
@@ -88,6 +93,7 @@ def rules_snapshot():
     root = RULE_FILE.parents[1]
     paths = [root/'SKILL.md'] + sorted(p for p in (root/'references').rglob('*')
                                       if p.is_file() and p.suffix in ('.md','.json'))
+    paths += sorted(p for p in (root/'scripts').glob('*') if p.suffix in ('.py','.js') and p.name!='review_loop.py')
     metadata = root/'agents/openai.yaml'
     if metadata.exists():paths.append(metadata)
     instructions = {p.relative_to(root).as_posix():p.read_text(encoding='utf-8-sig') for p in paths}
@@ -150,6 +156,9 @@ def semantic_template(bundle, batch_rules=None):
             'batch_rules_hash': digest(batch_rules or []), 'status': 'pending',
             'reviewer': '', 'reviewed_ids': [], 'findings': [],
             'instruction': '读取共享经验规则，逐条读全部当前话术、上下文、考点、来源及本批反馈。完成后填写reviewed_ids、结论和证据；不要伪造人工审核。'}
+    if bundle.get('schema_version')==3:
+        result['turn_reviews']={row_id(r):dict(intent='',branch='',evidence='',context='',criteria='',safety=[])
+                                for r in bundle['rows'] if valid_identity(r)}
     novelty = novelty_report(bundle)
     if novelty['active']:
         result['novelty_review'] = {
@@ -247,7 +256,10 @@ def check_novelty(bundle, semantic, report, issue):
     if not report['active']:return
     for error in report['errors']:issue('NOV01','',error)
     if report['errors']:return
-    if report['history_scope']=='unavailable':
+    fresh=bundle.get('schema_version')==3 and report['mode']=='new'
+    if fresh and report['history_scope']=='unavailable':
+        issue('NOV01','','全新批次未取得历史，跨批次查重未完成',pending=True)
+    elif report['history_scope']=='unavailable':
         issue('NOV01','','历史资料未取得：仅完成本批内部查重，不能声称跨批次已去重',pending=True,blocking=False)
     review=semantic.get('novelty_review') if isinstance(semantic,dict) else None
     ids=row_ids(bundle);sessions=list(dict.fromkeys(str(r['Session']) for r in bundle['rows']))
@@ -268,7 +280,7 @@ def check_novelty(bundle, semantic, report, issue):
     for c in report['candidates']:
         d=by_id.get(c['candidate_id'],{});v=d.get('verdict')
         reason=d.get('reason');auth=d.get('authorization')
-        if v=='authorized_reuse' and isinstance(reason,str) and reason.strip() and isinstance(auth,str) and auth.strip():
+        if not fresh and v=='authorized_reuse' and isinstance(reason,str) and reason.strip() and isinstance(auth,str) and auth.strip():
             c['decision']={'verdict':v,'reason':reason,'authorization':auth};continue
         if v=='distinct' and not c['exact'] and isinstance(reason,str) and reason.strip():
             c['decision']={'verdict':v,'reason':reason};continue
@@ -409,8 +421,8 @@ def dependency_graph(bundle):
 
 def check_bundle(bundle, semantic=None, batch_rules=None):
     issues = []
-    def issue(rule, identity, message, evidence=None, pending=False, blocking=True):
-        issues.append({'rule': rule, 'row_id': identity, 'status': '待确认' if pending else '不通过',
+    def issue(rule, identity, message, evidence=None, pending=False, blocking=True, origin='程序'):
+        issues.append({'origin':origin if blocking else '现场', 'rule': rule, 'row_id': identity, 'status': '待确认' if pending else '不通过',
                        'message': message, 'evidence': evidence, 'blocking': blocking})
     if not isinstance(bundle, dict) or not isinstance(bundle.get('rows'), list) or not bundle['rows']:
         return {'blocking': True, 'issues': [{'rule': 'STR01', 'message': 'rows必须为非空数组', 'blocking': True}], 'checked_rounds': 0}
@@ -485,7 +497,13 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
             issue('CAT01', sid, '一个用例跨越多个一级场景')
         if not is_v2(bundle) and len({r['难易程度'] for r in group}) != 1:
             issue('SCO01', sid, '同用例难度不一致')
+    if 'target_sessions' in req:
+        count=req['target_sessions']
+        if type(count) is not int or count!=len(cases):
+            issue('STR02','','Session数不符',{'expected':count,'actual':len(cases)})
     target = req.get('target_rounds'); tolerance = req.get('round_tolerance', 0)
+    if target is None and 'target_sessions' in req:
+        target=len(rows)
     if type(target) is not int or target < 1 or type(tolerance) is not int or tolerance < 0:
         issue('STR02', '', '须明确目标话术轮数和非负容差')
     elif abs(len(rows) - target) > tolerance:
@@ -506,6 +524,8 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         graph = dependency_graph(bundle)
         for identity, deps in graph.items():
             for dep in deps:
+                if dep in graph and positions[dep]>=positions[identity] and bundle['schema_version']==3:
+                    issue('STR01',identity,'依赖须早于本轮',dep)
                 if dep not in graph:issue('STR01', identity, '依赖轮次不存在', dep)
         # A topological elimination detects cycles without recursion depth limits.
         remaining = {k:set(v) & set(graph) for k,v in graph.items()}
@@ -544,12 +564,12 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         if memories and row['一级场景'] != req.get('memory_scenario', '个性化记忆'):
             issue('CAT01', identity, '长期／短期记忆专项须归记忆场景')
         for memory in memories:
-            if not isinstance(memory, dict) or memory.get('kind') not in MEMORY_KINDS:
+            if not isinstance(memory, dict) or memory.get('kind') not in (MEMORY_KINDS | ({'long_missing'} if bundle['schema_version']==3 else set())):
                 issue('MEM01', identity, '未知记忆类型'); continue
             kind = memory['kind']; owner = memory.get('owner'); fact = memory.get('fact')
             if not owner or not fact:issue('MEM01', identity, '记忆须指定主体与事实ID')
             if kind != 'isolation' and owner != row['预期说话人']:issue('MEM01', identity, '记忆主体与当前说话人不符')
-            if kind != 'isolation':positive.add(identity)
+            if kind not in ('isolation','long_missing'):positive.add(identity)
             if kind not in ('long_read', 'short_read'):continue
             source = memory.get('source')
             if source == 'preload':
@@ -582,7 +602,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                     if not req.get('history_isolation_plan'):issue('MEM02', identity, '缺少排除短期／恢复历史的验收方案', pending=True)
             if kind == 'long_read':
                 issue('MEM02', identity, '实测仍须核对实际模型输入和长期来源；轮数不证明已隔离', pending=True, blocking=False)
-        if calls and (not catalog.get('source') or not catalog.get('version')):
+        if (calls or assertion.get('forbidden_tools')) and (not catalog.get('source') or not catalog.get('version')):
             issue('TOL01', identity, '缺少本批工具清单来源／版本', pending=True)
         for call in calls:
             if not isinstance(call, dict):issue('TOL01', identity, '工具考点应为对象');continue
@@ -603,7 +623,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     if ratio is not None:
         if type(ratio) not in (int, float) or not 0 <= ratio <= 1:issue('STR02', '', '覆盖比例须在0到1之间')
         elif len(positive) / len(rows) < ratio:issue('STR02', '', '记忆或工具正向覆盖未达到本批比例', {'actual': len(positive)/len(rows), 'required': ratio})
-    if req.get('cover_all_voice_tools'):
+    if req.get('cover_all_voice_tools') and bundle['schema_version']!=3:
         missing = {k for k,v in tools.items() if isinstance(v, dict) and v.get('entry') == 'voice'} - covered
         if missing:issue('TOL01', '', '存在未覆盖的普通语音工具', sorted(missing))
 
@@ -636,13 +656,20 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     else:
         known = {r['id'] for r in rulebook()}
         for finding in semantic['findings']:
-            if (not isinstance(finding, dict) or finding.get('rule') not in known
+            if (not isinstance(finding, dict) or not isinstance(finding.get('rule'),str) or not isinstance(finding.get('row_id'),str) or finding.get('rule') not in known
                     or finding.get('row_id') not in by_id or not finding.get('message') or not finding.get('evidence')):
                 issue('SEM01', '', '语义发现缺少有效规则、位置、原文／判定证据');continue
-            issue(finding['rule'], finding['row_id'], finding['message'], finding['evidence'], pending=finding.get('status') == '待确认')
+            issue(finding['rule'], finding['row_id'], finding['message'], finding['evidence'], pending=finding.get('status') == '待确认',origin='代理语义复核')
     novelty = novelty_report(bundle)
     check_novelty(bundle,semantic,novelty,issue)
-    return {'dataset_hash': digest(bundle), 'rules_hash': rules_hash(), 'checked_rounds': len(rows), 'cases': len(cases),
+    audit={}
+    if bundle['schema_version']==3 and len(by_id)==len(rows):
+        audit=quality.run(bundle,by_id,facts,semantic,valid_semantic,issue,issues)
+        for x in issues:
+            if x['row_id'] in by_id:
+                x['utterance']=by_id[x['row_id']]['对话文本']
+    valid_semantic=valid_semantic and len(by_id)==len(rows) and not any(x['rule']=='SEM01' for x in issues)
+    return {'audit':audit,'dataset_hash': digest(bundle), 'rules_hash': rules_hash(), 'checked_rounds': len(rows), 'cases': len(cases),
             'positive_memory_tool_rounds': len(positive), 'covered_tools': sorted(covered),
             'schema_version':bundle['schema_version'],'dimension_coverage':coverage,'dimension_balance':balance,'novelty':novelty,
             'issues': issues, 'blocking': any(x['blocking'] for x in issues),
@@ -762,12 +789,17 @@ def stratified_sample(bundle, pool, size, cycle, covered_ids=()):
 
 def write_report(run, report, batch=None):
     lines=['# 数据集质量检查','',f"全量检查：{report['checked_rounds']}轮／{report.get('cases',0)}个用例。",
-           '确定性检查与语义复核记录均绑定当前版本；不代表机器人实测通过。',
+           '检查尚未通过。' if report['blocking'] else '当前设计检查通过，不代表机器人实测通过。',
            '合成演示／测试运行：'+str(report.get('synthetic',False)),
            '', '| 规则 | 位置 | 结论 | 判定依据 |','| --- | --- | --- | --- |']
     for issue in report['issues']:
-        vals=[issue['rule'],issue.get('row_id',''),issue.get('status','不通过'),issue['message']]
+        rule=issue['rule']
+        evidence=json.dumps(issue['evidence'],ensure_ascii=False) if issue.get('evidence') is not None else ''
+        kind=issue.get('origin','程序')
+        vals=[rule+' · '+kind,issue.get('row_id',''),issue.get('status','不通过') if issue.get('blocking') else '实测提醒',
+              '　'.join(x for x in [issue['message'],issue.get('utterance'),evidence] if x)]
         lines.append('| '+' | '.join(str(v).replace('|','／').replace('\n','<br>') for v in vals)+' |')
+    lines+=quality.markdown(report)
     novelty=report.get('novelty',{})
     if novelty.get('active'):
         lines+=['','## 内容查重范围','',
@@ -868,6 +900,15 @@ def sample_run(run, semantic):
         if type(size) is not int or not 1<=size<=200:raise LoopError('sample_size须为1—200，默认20')
         number=len(state['batches'])+1;identity=f'batch-{number:03d}'
         failed=failed_review_ids(state,ids)
+        if bundle['schema_version']==3:
+            mapping={row_id(r):r for r in bundle['rows']}
+            for key in failed:
+                source=state['reviews'][key]['batch_id']
+                resolution=read_json(run/'resolutions'/f'{source}.json')
+                rec=resolution.get('repairs',{}).get(key,{})
+                current={'row':mapping[key],'assertion':bundle.get('assertions',{}).get(key,{})}
+                if not rec or (current==rec['before'] and not quality.text(rec.get('unchanged_reason'))):
+                    raise LoopError('修订已撤回或缺少修订依据，不能提交复核：'+key)
         regression=failed[:size]
         # Displayed but superseded, unsubmitted items have no human verdict.
         pool=[x for x in ids if x not in state['reviews']]
@@ -905,6 +946,7 @@ def sample_run(run, semantic):
         if snapshot_file.exists():
             if digest(read_json(snapshot_file))!=snapshot_hash:raise LoopError('历史规则快照已被修改，不能覆盖')
         else:write_json(snapshot_file,snapshot)
+        write_json(run/'batch-reports'/f'{identity}.json',report)
         write_json(run/'batches'/f'{identity}.json',batch)
         write_json(run/'semantic-reviews'/f'v{state["version"]:03d}.json',semantic)
         feedback={'batch_id':identity,'dataset_hash':state['dataset_hash'],'completed':False,'reviewer':'',
@@ -925,6 +967,9 @@ def submit_feedback(run, feedback):
         if not isinstance(feedback,dict) or feedback.get('completed') is not True:raise LoopError('请明确完成本批核验')
         if feedback.get('batch_id')!=batch['id'] or feedback.get('dataset_hash')!=state['dataset_hash']:raise LoopError('审核来自旧批次／旧版本')
         if not isinstance(feedback.get('reviewer'),str) or not feedback['reviewer'].strip():raise LoopError('请填写实际审核人；自动化测试须标合成测试')
+        draft=run/'drafts'/f"{batch['id']}.json"
+        if draft.exists() and feedback.get('revision')!=read_json(draft)['revision']:
+            raise LoopError('草稿版本已变化，请核对后再提交。')
         entries=feedback.get('entries');wanted=batch['new_ids']+batch['regression_ids']
         if not isinstance(entries,list) or any(not isinstance(e,dict) for e in entries):raise LoopError('审核条目格式错误')
         found=[e.get('id') for e in entries]
@@ -933,6 +978,15 @@ def submit_feedback(run, feedback):
             if entry.get('result') not in ('pass','fail'):raise LoopError('每条均须明确通过或有问题')
             if entry['result']=='fail' and (not isinstance(entry.get('note'),str) or not entry['note'].strip()):raise LoopError('有问题的条目须说明问题')
         if batch['rules_hash']!=rules_hash():raise LoopError('检查器规则已改变，请保留当前审核并重新开启核验')
+        snapshot=read_json(run/batch['rules_snapshot'])
+        frozen=read_json(run/'batch-reports'/f"{batch['id']}.json")
+        current=read_json(run/'check-report.json')
+        if (batch['version']!=state['version'] or batch['dataset_hash']!=state['dataset_hash']
+                or batch['batch_rules_hash']!=digest(state['batch_rules'])
+                or digest(snapshot)!=batch['rules_hash'] or frozen.get('blocking')
+                or frozen.get('dataset_hash')!=state['dataset_hash'] or frozen.get('rules_hash')!=batch['rules_hash']
+                or digest(frozen)!=batch['report_hash'] or digest(current)!=batch['report_hash']):
+            raise LoopError('审核证据与当前批次不一致，不能完成')
         write_json(run/'feedback'/f"{batch['id']}.json",feedback)
         for entry in entries:
             state['reviews'][entry['id']]={**entry,'fingerprint':batch['fingerprints'][entry['id']],
@@ -951,6 +1005,8 @@ def revise_run(run, bundle, resolution=None):
     with run_lock(run) as run:
         state,old=load_run(run)
         if state['stage'] not in ('needs_revision','checking'):raise LoopError('当前阶段不可静默修订，请先完成人工提交')
+        if old['schema_version']==3 and (not isinstance(bundle,dict) or bundle.get('schema_version')!=3):
+            raise LoopError('不能通过降级格式绕过检查')
         report=check_bundle(bundle)
         if any(x['rule']=='STR01' for x in report['issues']):raise LoopError('修订的基本结构无效')
         if state['ever_seen'] and not set(row_ids(old))<=set(row_ids(bundle)):raise LoopError('不得静默删除／重编号已进入人工审核的条目')
@@ -962,6 +1018,27 @@ def revise_run(run, bundle, resolution=None):
                 raise LoopError('须记录上批反馈、全量同类排查范围、修复摘要及本批新增规则')
             if any(not isinstance(r,dict) or not r.get('description') or not r.get('evidence') for r in resolution['rules']):
                 raise LoopError('新增检查规则须有描述及人工反馈依据')
+            if old['schema_version']==3:
+                repairs=resolution.get('repairs')
+                latest=read_json(run/'feedback'/f"{state['batches'][-1]}.json")
+                failed={x['id']:x['note'] for x in latest['entries'] if x['result']=='fail'}
+                if not isinstance(repairs,dict) or set(repairs)!=set(failed):
+                    raise LoopError('须逐条记录本轮问题与修复依据')
+                resolution=copy.deepcopy(resolution)
+                records=resolution['repairs']
+                valid_rules={r['id'] for r in rulebook()}
+                for key,note in failed.items():
+                    rec=records[key]
+                    if (not isinstance(rec,dict) or not quality.text(rec.get('cause'))
+                            or not quality.text(rec.get('rule')) or rec['rule'] not in valid_rules
+                            or not quality.strings(rec.get('scope')) or key not in rec['scope']
+                            or set(rec['scope'])-set(row_ids(bundle))):
+                        raise LoopError('修复须有原因、规则编号和受影响轮次：'+key)
+                    before,after=[{'row':next(r for r in b['rows'] if row_id(r)==key),
+                                   'assertion':b.get('assertions',{}).get(key,{})} for b in (old,bundle)]
+                    if before==after and not quality.text(rec.get('unchanged_reason')):
+                        raise LoopError('未见本轮修订，须说明保留原因并交人工复核：'+key)
+                    rec.update(original_feedback=note,before=before,after=after)
             write_json(run/'resolutions'/f"{state['batches'][-1]}.json",resolution)
             state['batch_rules'] += [{'source_batch':state['batches'][-1],**r} for r in resolution['rules']]
         state['regression']=failed_review_ids(state,row_ids(bundle))
@@ -977,8 +1054,10 @@ def refresh_run(run, reason):
     if not isinstance(reason,str) or not reason.strip():raise LoopError('refresh须说明重开原因')
     with run_lock(run) as run:
         state,bundle=load_run(run)
-        previous = read_json(run/'batches'/f"{state['batches'][-1]}.json") if state['batches'] else None
-        if not previous or previous['rules_hash']==rules_hash():
+        previous = read_json(run/'batches'/f"{state['batches'][-1]}.json") if state['batches'] else {}
+        candidates=[previous,state.get('human_review_waiver',{}),*state.get('agent_rechecks',[])]
+        previous=max(candidates,key=lambda x:x.get('version',0))
+        if state['stage'] not in ('awaiting_review','completed','needs_revision') or not previous or previous['rules_hash']==rules_hash():
             raise LoopError('规则未变化；正常反馈修订使用revise，不重新抽掉当前批次')
         if state['stage']=='needs_revision':raise LoopError('已有人工问题需先通过revise全量排查，不能用refresh跳过')
         final=run/'final-report.md'
@@ -987,6 +1066,8 @@ def refresh_run(run, reason):
             archive.parent.mkdir(parents=True,exist_ok=True)
             if archive.exists() and archive.read_bytes()!=final.read_bytes():raise LoopError('旧交付报告归档冲突，不能覆盖')
             if not archive.exists():archive.write_bytes(final.read_bytes())
+        if 'human_review_waiver' in state:
+            state.setdefault('past_waivers',[]).append(state.pop('human_review_waiver'))
         refreshes=state.setdefault('refreshes',[])
         refreshes.append({'reason':reason,'superseded_batch':state['pending_batch'],
                           'old_rules_hash':previous['rules_hash'],'new_rules_hash':rules_hash()})
@@ -1001,20 +1082,53 @@ def refresh_run(run, reason):
         return state
 
 
-def review_html(run, token):
+def save_draft(run, form):
+    with run_lock(run) as run:
+        state,_=load_run(run)
+        if (state['stage']!='awaiting_review' or state['pending_batch']!=form.get('batch_id')
+                or form.get('dataset_hash')!=state['dataset_hash']):
+            raise LoopError('仅保存当前待审批次。')
+        batch=read_json(run/'batches'/f"{state['pending_batch']}.json")
+        if batch['rules_hash']!=rules_hash():
+            raise LoopError('规则已变化，先重新核验。')
+        path=run/'drafts'/f"{batch['id']}.json"
+        version=read_json(path)['revision'] if path.exists() else 0
+        if form.get('revision',0)!=version:
+            raise LoopError('另一页面已保存更新，请先核对最新草稿。')
+        valid=set(batch['new_ids']+batch['regression_ids'])
+        entries={}
+        for e in form.get('entries',[]):
+            if (e['id'] not in valid or e['id'] in entries or e.get('result') not in ('','pass','fail')
+                    or not isinstance(e.get('note'),str) or len(e['note'])>4000):
+                raise LoopError('草稿内容无效。')
+            entries[e['id']]={'result':e['result'],'note':e['note']}
+        write_json(path,dict(revision=version+1,batch_id=batch['id'],dataset_hash=batch['dataset_hash'],
+                             reviewer=form.get('reviewer',''),entries=entries))
+        return version+1
+
+
+def review_html(run, token, nonce='preview'):
     state,bundle=load_run(run)
     if state['stage']!='awaiting_review':return '<!doctype html><meta charset="utf-8"><p>当前没有待审核批次。</p>'
     batch=read_json(Path(run)/'batches'/f"{state['pending_batch']}.json")
     mapping={row_id(r):r for r in bundle['rows']}
+    draft_path=Path(run)/'drafts'/f"{batch['id']}.json"
+    draft=read_json(draft_path) if draft_path.exists() else {}
+    if draft and draft.get('dataset_hash')!=batch['dataset_hash']:
+        raise LoopError('草稿与当前版本不符。')
+    run_key=digest([str(Path(run).resolve()),batch['id'],batch['rules_hash']])
     esc=lambda x:html.escape(str(x),quote=True)
     parts=['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">',
-           '<title>真机数据集人工抽检</title><style>body{font:16px/1.6 system-ui;max-width:1000px;margin:32px auto;padding:0 16px;color:#17202a}article{border:1px solid #ccd1d1;padding:20px;margin:20px 0;border-radius:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere}textarea{width:95%;min-height:70px}select,input,button{font:inherit;padding:8px}small{color:#566573}summary{cursor:pointer}</style>',
+           '<title>真机数据集人工抽检</title><style>body{font:16px/1.6 system-ui;max-width:1000px;margin:32px auto;padding:0 16px;color:#17202a}article{border:1px solid #ccd1d1;padding:20px;margin:20px 0;border-radius:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere}textarea{width:95%;min-height:70px}select,input,button{font:inherit;padding:8px}small{color:#566573}summary{cursor:pointer;color:#15615a;margin:8px 0}aside{position:sticky;top:0;background:#e9f5f2;padding:12px;border-bottom:1px solid #96c7bd}button{background:#14665f;color:white;border:none;border-radius:6px}article{background:white}body{background:#f8fafb}h2{font-size:19px}li{margin:5px 0}</style>',
            '<h1>人工抽检</h1>',f'<p>第{batch.get("review_round",len(state["batches"]))}轮，共{len(batch["new_ids"])+len(batch["regression_ids"])}个Turn：修复复核{len(batch["regression_ids"])}个，新抽检{len(batch["new_ids"])}个。</p>',
            '<p>按话术轮数核验。展开可看整用例用户话术、预置及结构化考点；没有机器人实际回答时，检查数据设计。每项都明确选择后提交。</p>',
            '<form method="post" action="/submit">',f'<input type="hidden" name="token" value="{esc(token)}">',
            f'<input type="hidden" name="batch_id" value="{esc(batch["id"])}">',
            f'<input type="hidden" name="dataset_hash" value="{esc(batch["dataset_hash"])}">',
-           '<label>实际审核人 <input name="reviewer" required maxlength="100"></label>']
+           f'<input type="hidden" name="run_key" value="{run_key}">',
+           f'<input type="hidden" name="revision" value="{draft.get("revision",0)}">',
+           '<aside><b id="count"></b>　<span id="draft">'+('已恢复本机草稿，尚未提交' if draft else '选择后自动保存到本机')+'</span>　<button id="retry" type="button">重试保存</button></aside>',
+           f'<label>实际审核人 <input name="reviewer" required maxlength="100" value="{esc(draft.get("reviewer",""))}"></label>']
     if batch.get('rules_snapshot'):
         snapshot=read_json(Path(run)/batch['rules_snapshot'])
         if digest(snapshot)!=batch['rules_hash']:raise LoopError('当前批次规则快照损坏')
@@ -1038,11 +1152,19 @@ def review_html(run, token):
                   criterion_html,
                   '<details><summary>查看整例及依赖、考点、预置与工具来源</summary><pre>'+esc(json.dumps(context,ensure_ascii=False,indent=2))+'</pre></details>',
                   '<details><summary>本批反馈规则</summary><pre>'+esc(json.dumps(state['batch_rules'],ensure_ascii=False,indent=2))+'</pre></details>']
+        dialog=''.join('<li>'+esc(row_id(item))+'　'+esc(item['预期说话人'])+'　'+esc(item['对话文本'])+'</li>' for item in context['context'])
+        parts.append('<details><summary>对话顺序与前置话术</summary><ol>'+dialog+'</ol></details>')
         if identity in state['reviews']:
             previous=state['reviews'][identity]
             old_batch=read_json(Path(run)/'batches'/f"{previous['batch_id']}.json")
             old_bundle=read_json(Path(run)/'versions'/f"v{old_batch['version']:03d}.bundle.json")
             old_context=review_context(old_bundle,identity)
+            was=next(x for x in old_bundle['rows'] if row_id(x)==identity)
+            diff=''.join(f'<li>{esc(name)}　{esc(was.get(name))} → {esc(row[name])}</li>' for name in row if was.get(name)!=row[name])
+            file=Path(run)/'resolutions'/f"{previous['batch_id']}.json"
+            repair=read_json(file).get('repairs',{}).get(identity,{}) if file.exists() else {}
+            parts.append('<strong>本轮改动</strong><ul>'+(diff or '<li>表格本行未变，请核对关联条件和说明。</li>')+'</ul><p>'+
+                         esc(repair.get('cause',''))+' '+esc(repair.get('unchanged_reason',''))+'</p>')
             parts += ['<p>上批反馈：'+esc(previous.get('note',''))+'</p>',
                       '<details><summary>修改前后对照（含同用例关联字段）</summary><strong>修改前</strong><pre>'+esc(json.dumps(old_context,ensure_ascii=False,indent=2))+'</pre>',
                       '<strong>修改后</strong><pre>'+esc(json.dumps(context,ensure_ascii=False,indent=2))+'</pre></details>']
@@ -1052,11 +1174,15 @@ def review_html(run, token):
                     if digest(old_rules)!=old_batch['rules_hash']:raise LoopError('旧批次规则快照损坏')
                     parts+=['<details><summary>修改前规则快照（当前规则见页首）</summary><pre>'+esc(json.dumps(old_rules,ensure_ascii=False,indent=2))+'</pre></details>']
                 else:parts+=['<p>旧批次仅保存规则摘要，未保存内容快照，无法还原旧判据。</p>']
-        parts += [f'<label>结论 <select name="result:{esc(identity)}" required><option value="">请选择</option><option value="pass">通过</option><option value="fail">有问题</option></select></label>',
-                  f'<p><label>问题说明（有问题时必填）<br><textarea name="note:{esc(identity)}" maxlength="4000"></textarea></label></p></article>']
+        saved=draft.get('entries',{}).get(identity,{})
+        yes=' selected' if saved.get('result')=='pass' else ''
+        no=' selected' if saved.get('result')=='fail' else ''
+        parts += [f'<label>结论 <select name="result:{esc(identity)}" required><option value="">请选择</option><option value="pass"{yes}>通过</option><option value="fail"{no}>有问题</option></select></label>',
+                  f'<p><label>问题说明（有问题时必填）<br><textarea name="note:{esc(identity)}" maxlength="4000">{esc(saved.get("note",""))}</textarea></label></p></article>']
     parts += ['<p><label><input type="checkbox" name="completed" value="yes" required>本批所有条目已核验完成</label></p>',
               '<button type="submit">提交本批核验结果</button></form></html>']
-    return ''.join(parts)
+    js=Path(__file__).with_name('review.js').read_text(encoding='utf8')
+    return ''.join(parts).replace('</form></html>',f'</form><script nonce="{nonce}">{js}</script></html>')
 
 
 def serve_review(run, port=0):
@@ -1064,23 +1190,31 @@ def serve_review(run, port=0):
     if status(run)['stage']!='awaiting_review':raise LoopError('先通过全量检查并抽样，再开启人工审核页')
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args):pass
-        def send(self,code,body):
+        def send(self,code,body,nonce=''):
+            scripts=f"; script-src 'nonce-{nonce}'; connect-src 'self'" if nonce else ''
             raw=body.encode('utf-8');self.send_response(code)
             self.send_header('Content-Type','text/html; charset=utf-8')
             self.send_header('Content-Length',str(len(raw)))
             self.send_header('Cache-Control','no-store')
             self.send_header('X-Content-Type-Options','nosniff')
-            self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+            self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"+scripts)
             self.end_headers();self.wfile.write(raw)
         def valid_host(self):return self.headers.get('Host') in (f'127.0.0.1:{self.server.server_port}',f'localhost:{self.server.server_port}')
         def do_GET(self):
             if not self.valid_host():return self.send(403,'Host不允许')
+            if self.path=='/session':
+                state=status(run)
+                if state['stage']!='awaiting_review':return self.send(409,'批次已结束')
+                b=read_json(run/'batches'/f"{state['pending_batch']}.json")
+                return self.send(200,json.dumps(dict(token=token,batch_id=b['id'],dataset_hash=b['dataset_hash'],
+                                                    run_key=digest([str(run),b['id'],b['rules_hash']]))))
             if self.path!='/':return self.send(404,'不存在')
-            with run_lock(run):body=review_html(run,token)
-            self.send(200,body)
+            nonce=secrets.token_urlsafe(24)
+            with run_lock(run):body=review_html(run,token,nonce)
+            self.send(200,body,nonce)
         def do_POST(self):
             if not self.valid_host():return self.send(403,'Host不允许')
-            if self.path!='/submit':return self.send(404,'不存在')
+            if self.path not in ('/submit','/draft'):return self.send(404,'不存在')
             origin=self.headers.get('Origin')
             if origin and origin not in (f'http://127.0.0.1:{self.server.server_port}',f'http://localhost:{self.server.server_port}'):
                 return self.send(403,'Origin不允许')
@@ -1094,7 +1228,14 @@ def serve_review(run, port=0):
                 feedback={'batch_id':one('batch_id'),'dataset_hash':one('dataset_hash'),'reviewer':one('reviewer'),
                           'completed':one('completed')=='yes',
                           'entries':[{'id':x,'result':one('result:'+x),'note':one('note:'+x)} for x in batch['new_ids']+batch['regression_ids']]}
+                if self.path=='/draft':
+                    feedback['revision']=int(one('revision') or '0')
+                    return self.send(200,str(save_draft(run,feedback)))
+                if 'revision' in form:
+                    feedback['revision']=int(one('revision'))
                 result=submit_feedback(run,feedback)
+            except OSError:
+                return self.send(409,'审核文件缺失或不可读，已停止提交，请保留草稿并核对本机运行目录。')
             except (LoopError,ValueError,KeyError,TypeError) as exc:return self.send(400,'<p>'+html.escape(str(exc))+'</p><p>返回上一页补齐后提交。</p>')
             self.server.review_submitted=True
             message=('抽检通过，当前版本已完成。' if result['stage']=='completed' else
@@ -1143,7 +1284,8 @@ def main():
                     result=semantic_template(bundle,state['batch_rules']);write_json(run/'semantic-template.json',result)
                 else:
                     result=check_bundle(bundle,read_json(args.semantic_review) if args.semantic_review else None,state['batch_rules'])
-                    write_json(run/'check-report.json',result);write_report(run,result)
+                    destination=run if state['stage']=='checking' else run/'diagnostics'
+                    write_json(destination/'check-report.json',result);write_report(destination,result)
         print(json.dumps(result,ensure_ascii=False,indent=2))
         if args.command=='check' and result['blocking']:raise SystemExit(2)
     except (LoopError,OSError,ValueError) as exc:

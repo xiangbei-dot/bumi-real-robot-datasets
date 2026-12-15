@@ -29,6 +29,7 @@ python "<SKILL_DIR>/scripts/review_loop.py" serve --run-dir runs/batch-a
   "batch_id": "batch-001",
   "inspected_ids": ["1/1", "2/1"],
   "rules": [{"description": "本批新增的同类问题检查规则", "evidence": "人工原反馈及代表原句"}],
+  "repairs": {"1/1": {"cause": "原判据重叠", "scope": ["1/1", "2/1"], "rule": "SCO01"}},
   "summary": "实际检查范围、同类修复；规则覆盖判断、规则ID或位置、新增或补强文件及同步结果"
 }
 ```
@@ -84,3 +85,12 @@ python "<SKILL_DIR>/scripts/review_loop.py" finalize --run-dir runs/batch-a --se
 ```
 
 只在checking且无遗留已提交失败时完成，保存用户依据、规则快照及检查记录，报告“跳过人工抽检”，不生成抽样批次或人工通过。
+
+## v3 抽检与恢复
+
+- 填写 [逐轮复核字段](bundle-format.md)。检查报告列原文、规则编号、依据、检查来源、实际工具次数和参数、难度组成、记忆状态、分支和覆盖分布。按 Turn 去重统计，实测条件另列。自动检查通过不证明实机完成。
+- 每轮明确失败的 ID 都须在 resolution.repairs 单独写 cause、scope（包含自身的受影响 ID 列表）和 rule（已登记规则编号）。程序保存原评论、修复前后行和断言。仅修改关联条件或有依据保留原行时写 unchanged_reason，仍须回到人工复核。旧 v1/v2 使用原记录格式。
+- 审核页显示进度和逐项差异。看到“草稿已保存在本机”再关页。草稿保存在本批私有 drafts 目录，不代表已提交。刷新或重新运行 serve 并打开新链接即可恢复已保存部分。同批次同端口重启可重取令牌，旧批次和旧草稿版本不能覆盖新记录。仅明确提交后才进入下一步。
+- 规则变化后，免抽检完成的版本也可 refresh。旧授权归档，不自动继承到新版本。
+
+- 抽样时保存 batch-reports 检查快照。待审核、待修复或已完成时再运行 check，结果进入 diagnostics，原审核报告保持不变。证据不完整不接收提交。
