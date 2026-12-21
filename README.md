@@ -1,91 +1,185 @@
 # Bumi 真机评测数据集 Skill
 
-一次提交需求，代理生成数据、自动全量质检，每轮合计抽20个Turn交给人核验。失败修复项先占名额，再补新样本，已人工通过项不再抽检。发现问题后全表同类修复；本轮无问题且无遗留失败项后结束。
+在 Codex 里用一句话生成或检查真机语音评测集。你提供场景、录制条件和本批要求，Codex 生成话术与考点，逐轮复核，再把需要人工确认的样本交给你。
 
-默认每批重新构思话术、具体情境与多轮剧情。历史数据仅在私有运行区供查重；换人名、数字或同义词仍可能是重复。Skill不携带完整话术题库。工具、维度及用户指定的身份和固定预置可以沿用。
+**第一次使用** → [安装](#安装) · [复制指令](#常用指令) · [看懂交付物](#交付物) · [提交与恢复抽检](#人工抽检)
 
-新版生成格式为v3，共14字段，保留五个维度列。维度是感知理解、调用管理（含内部记忆）、回复质量、语音表现、动作交互；语音每轮必评，其他维度按题选择，不涉及N/A。回复质量按准确/需求/表达挑重点；语音列只写“人工评分”，现场人员按流畅度和可懂度直接打 2、1、0 分，Judge 不判语音。动作交互按现场观察核对。同例Turn可跨场景和难度，保持对话顺序。
+**二次开发** → [运行测试](#开发环境) · [找到改动位置](#模块地图) · [扩展一条检查规则](#扩展示例) · [复跑与提交](#复跑与提交)
 
-新题使用 [v10 逐考点规则](skills/bumi-real-robot-datasets/references/robot-judge-v10.md)。v3 是数据格式，v10 是评分规则。动作按现场记录逐项核验，回复质量和动作交互都能标记核心项。旧任务沿用原评分版本。
+## 安装
 
-**状态：可运行的本地预发布版。许可证尚未确定，暂未授予开源使用许可；不作为已完成许可的开源发行。**
+准备好 Codex、Python 3.10 或更高版本，以及本仓库的读取权限。检查器和本机审核页仅用 Python 标准库，无需单独配置模型密钥。
 
-## 使用者如何开始
-
-把`skills/bumi-real-robot-datasets`目录安装为个人或项目Skill。当前Codex官方说明支持项目`.agents/skills`和个人Skill目录；具体位置与选择器见[官方技能文档](https://learn.chatgpt.com/docs/build-skills)。已有个人安装时应先备份，避免两个相同名称的副本同时被发现。
-
-也可以让Codex安装：
-
-> 从GitHub仓库 xiangbei-dot/bumi-real-robot-datasets 安装 skills/bumi-real-robot-datasets 这个子目录的Skill。若已有同名版本，先备份。
-
-预发布功能位于PR分支时需指定该分支；私有仓库需要访问权限。安装后在新会话中使用`$bumi-real-robot-datasets`，或在技能选择器中选择“真机评测数据集”。
-
-首次可以让Codex执行这句需求：
-
-> 用 $bumi-real-robot-datasets 生成全新75个Turn的真机语音评测数据集，覆盖五个场景，同一用例各Turn可跨场景。每Turn语音必评、其他维度按需选择，语音列只写“人工评分”，其余四列按需写考点；语音100%单列，其余四维尽量均衡，未选N/A。登记用户为测试用户甲，访客由其他人录制；使用我提供的当前工具与记忆资料。先本地生成、全量检查并对照已授权历史查重，再抽20个Turn给我核验，按反馈全表修复并沉淀未覆盖的通用规则。先不上传平台。
-
-也可说“检查这份已有数据集，先只出问题报告”。没有提供的工具、权限、记忆和窗口条件会列为待确认，不能猜测。
-
-## 自动闭环与人工节点
+在 Codex 里发送以下指令。
 
 ```text
-一次需求 → 代理生成 → 自动全量检查与修复 → 抽约20轮 → 人工明确提交
-                                                     ├─ 无问题 → 冻结交付
-                                                     └─ 有问题 → 排查并沉淀通用规则
-                                                                  ↓
-                   修复项＋新样本，合计20轮 ← 全量复检 ← 全表同类修复
+请从 GitHub 仓库 xiangbei-dot/bumi-real-robot-datasets 的 main 分支安装个人 Skill。
+仓库中的源目录是 skills/bumi-real-robot-datasets。若本机已有同名版本，请先备份，再更新。
+完成后告诉我实际安装路径，并确认 SKILL.md、references 和 scripts 都在同一目录下。
 ```
 
-1. 数量按用户话术Turn统计；抽样兼顾场景、考察维度、单／多轮、难度、记忆与工具类型。维度覆盖按Turn去重，多选比例之和可超过100%；程序报告差距，用户明确给了目标／容差才作硬性校验。
-2. 人工只说明哪句有什么问题；代理检查全体同类原因，并同步热词、考点、上下轮、预置与执行条件。同时检查规则覆盖，未覆盖的通用问题沉淀为生成约束和检查判据，供以后批次复用；已覆盖的避免重复，本批专属条件留在本批。
-3. 每轮总计20个Turn：先放尚未通过的修复项，再从未提交结论的条目中补新样本。已人工通过项，包括修复后通过项，不再抽检；变化由代理全量复核，不改写历史人工记录。
-4. 需要明确提交“本轮已核验”，空白／无评论不算通过。剩余修复项与新项合计不足20条时全抽；修复项超限则分轮，不丢失未复核项。
-5. 自动检查通过、本轮人工无新问题且没有遗留失败项才结束。报告区分实际提交覆盖和历史结论，不把展示或代理复核说成当前全量人工通过。
+安装后新开一个会话，输入 `$bumi-real-robot-datasets`，或在技能选择器中查找「真机评测数据集」。如果已经下载了仓库，也可以让 Codex 从本地的 [Skill 目录](skills/bumi-real-robot-datasets/) 安装。请保留整个目录，单独复制 `SKILL.md` 会缺少规则和检查器。
 
-代理提供本地审核页面，按批自动保存草稿。人选择“通过／有问题”、填写说明并提交；在当前持续执行的会话中，代理接收结果后继续。**本实现没有后台模型调度服务**：若会话中断，恢复同一运行目录即可继续，不能自动唤醒已结束的聊天。
+## 常用指令
 
-## 哪些检查真的由程序完成
+**生成一批新题**。首次试用可以直接用下面的合成示例。这里的“首次”指独立的新练习，没有要对照的历史题库。
 
-Python负责数量、字段、轮次、场景范围、维度/N/A一致性、覆盖统计、工具参数Schema、动态值来源、难度计数、记忆来源ID／间隔、抽样和版本状态。自然语言生成、独立考点是否拆分合理、维度是否名副其实、均衡合理性、语义复核和同类修复由宿主代理完成，不额外连接模型API，也不内置模型Key。
+```text
+用 $bumi-real-robot-datasets 做一次独立的首次练习，生成 8 个 Turn。
+知识与学习、闲聊与陪伴各 4 轮，其中包含一个两轮用例。说话人用测试用户甲。
+只设计纯问答与陪伴对话，不依赖设备工具、个人记忆或身体动作。
+先在本地生成并全量检查，给我检查报告、运行目录和人工核验链接。不要上传。
+```
 
-v2/v3必须声明生成模式与历史范围。程序对当前及历史话术、完整多轮序列做相同／近似文本筛查；代理逐Turn、整Session核对情境和剧情复用，并逐对解释候选。未处理候选或未完成查重语义记录会阻断抽样。没有取得历史时只能报告本批内部核验，不能声称跨批次已去重。v3 全新生成在缺少已知历史时暂停定稿，不能用授权复用放行旧题。字符相似度是筛查工具，不是新颖性分数。
+这次练习共 8 轮，少于默认的 20 轮抽检额度。全量检查通过后，审核页会展示全部 8 轮。
 
-全量语义复核记录绑定当前数据、提示词、共享经验、检查器及本批反馈规则；旧版本声明不能复用。生成和检查共用经验规则，原始反馈保留在私有记录，公共经验仅使用脱敏摘要与合成正反例。记录可追溯，但不能证明模型一定理解了每句话，人工抽检仍是必要环节。
+**检查已有数据集**。把表格作为附件，或把文件路径写进指令。
 
-实机工具是否当轮开放、恢复历史是否残留、现场动作是否完成等，需要实际证据。本项目检查的是**数据设计质量**，不冒充机器人实测评分。
+```text
+用 $bumi-real-robot-datasets 只读检查我提供的数据集和规则字典。
+按用例和轮次列出原文、问题、判断依据和修改建议，区分确定错误与需要现场确认的条件。
+不要修改原件，不启动人工抽检。
+```
 
-## 文件与手工复跑
+**根据反馈修订**。保留原运行目录，避免丢失已提交的审核记录。
 
-| 位置 | 内容 |
+```text
+用 $bumi-real-robot-datasets 继续上次审核。我已提交反馈。
+请检查同一用例的前后轮和全表同类问题，同步修正话术、热词、考点与执行条件。
+列出修改前后的差异，全量复检后再给我下一批核验链接。
+```
+
+### 正式录制前要补充什么
+
+| 信息 | 怎么写 |
 | --- | --- |
-| `skills/bumi-real-robot-datasets/SKILL.md` | 一条指令启动的工作约定 |
-| `skills/bumi-real-robot-datasets/references/quality-rules.json` | 公开编号、判据与检查方法 |
-| `skills/bumi-real-robot-datasets/references/learned-rules.json` | 人工发现的新通用问题，包含生成约束、检查判据及合成正反例 |
-| `skills/bumi-real-robot-datasets/references/feedback-learning.md` | 反馈去重、规则沉淀、全表复检与同步约定 |
-| `skills/bumi-real-robot-datasets/references/bundle-format.md` | 输入和语义复核格式 |
-| `skills/bumi-real-robot-datasets/references/checking-guide.md` | 完整语义检查提示词及程序边界 |
-| `skills/bumi-real-robot-datasets/references/review-workflow.md` | 检查、抽样、提交、恢复命令 |
-| `skills/bumi-real-robot-datasets/references/novelty.md` | 新生成／修订区分、历史对照范围、文本候选及语义查重 |
-| `tests/` | 状态机与质量边界回归测试 |
-| `TESTING.md` | 失败测试、通过结果与现场验证边界 |
+| 数量和范围 | 说明要多少轮、覆盖哪些场景、各占多少、哪些能力不测。**一个 Turn 是一句用户话术**，三轮用例占 3 个 Turn，归在同一个 Session 下。 |
+| 录制身份和环境 | 指定登记用户、访客由谁录制、设备初始状态、场地与可用的观察手段。例如验证回到起点，需要起点标线。 |
+| 工具和记忆 | 提供该版本语音入口可用的工具、参数、权限、记忆预置和短期窗口。缺失的条件列为待确认，不凭工具名称猜测能力。 |
+| 历史与交付 | 说明是全新生成、修订还是回归，提供可用的历史版本和目标位置。有历史却拿不到时，v3 新批次会暂停抽检与定稿。 |
 
-Python 3.10及以上，仅标准库。无需安装依赖。下列手工命令在本仓库根目录执行；安装后的代理使用当前Skill所在目录定位脚本。
+新题独立构思，授权历史仅用于查重。换掉人名和数字仍可能重复同一情境。检查时同时对比单轮话术与整段对话，详见[查重规则](skills/bumi-real-robot-datasets/references/novelty.md)。
+
+## 交付物
+
+默认表格包含 **数据集** 和 **规则字典** 两张表。另有检查报告和审核记录，便于追溯每次修改。
+
+| 想知道什么 | 去哪里看 |
+| --- | --- |
+| 录什么、这一轮评什么 | **数据集**。每轮一行，含用例、轮次、一二级场景、话术、难度、ASR 必含词、预期说话人、考察维度和五列考点，共 14 列。 |
+| 录制前要准备什么 | **规则字典**。按用例和轮次查预置事实、权限、初始状态、现场参照、判分条件及恢复要求。 |
+| 哪道题需要修改 | 运行目录中的 `check-report.md` 和 `check-report.json`，含规则编号、位置、证据、覆盖情况和待确认项。 |
+| 哪些题真的经过人工审核 | `final-report.md` 汇总审核结果。原始提交见 `feedback/`，修订记录见 `resolutions/`，各版数据见 `versions/`。 |
+
+### 怎样读一轮考点
+
+以“请往前走三步”为例，假设这一轮选了感知理解、调用管理、语音表现和动作交互。下表把同一行的五列展开，便于看清证据来源。
+
+| 维度 | 这一轮看什么 | 核对依据 |
+| --- | --- | --- |
+| 感知理解 | 是否理解“向前”和“三步” | 识别与意图记录 |
+| 调用管理 | 移动请求中的方向、步数和次数是否正确 | 实际工具声明、请求和回执。正式考点按本批工具契约写出工具名及参数。 |
+| 回复质量 | `N/A` | 这轮没有单独考察回复内容 |
+| 语音表现 | 人工评分 | 每轮由现场人员直接选 0、1 或 2 分，Judge 不代评 |
+| 动作交互 | 身体是否向前移动？是否恰好走了三步？ | 现场人员分别记录实际方向和步数 |
+
+**v3 是数据格式，v10 是逐考点评分规则。** 未选维度填 `N/A`。未触发的条件跳过，缺少必要证据时保留缺证状态。回复质量和动作交互可以标记核心项。新题按 [v10 规则](skills/bumi-real-robot-datasets/references/robot-judge-v10.md) 编写，旧任务沿用原版本。
+
+本工具检查数据设计。它不会执行机器人动作、写入记忆库或替平台评分。内部 [bundle 格式](skills/bumi-real-robot-datasets/references/bundle-format.md) 用于检查和追溯。需要同步飞书或导入平台时，请明确指定目标并核对导入格式。
+
+## 人工抽检
+
+1. **打开审核页。** 全量检查和逐轮语义复核通过后，Codex 返回本机链接。逐条选择“通过”或“有问题”，有问题时写明原因，勾选整批已核验后提交。自动保存的草稿不算提交。
+2. **复查修订。** Codex 根据反馈检查全表，修复同类问题并重新全量检查。每批默认最多 20 轮。上批有 5 轮未通过，下批优先复查这 5 轮，再补 15 轮新题。已通过的不重复抽，剩余不足 20 轮时全部抽取。
+3. **确认结束。** 本批没有新问题且没有遗留失败项时结束。抽检通过只代表实际抽到的范围。明确要求跳过人工抽检时仍需全量检查，并在报告中保留豁免依据。
+
+| 遇到的情况 | 可以直接告诉 Codex |
+| --- | --- |
+| 链接打不开或令牌失效 | “请从原运行目录恢复当前审核页，发我新链接，保留草稿，不重新抽样。” |
+| 已提交，页面显示等待修复 | “已提交，请读取原运行目录的状态并继续。” 页面负责保存反馈，只有仍在运行的 Codex 会话能接着处理。 |
+| 换了会话 | “请从这个运行目录恢复，先确认审核阶段和最近提交，再继续。” 附上上次保存的路径。 |
+
+---
+
+## 二次开发
+
+### 开发环境
+
+需要 Git 和 Python 3.10+。已有仓库时，直接从最新的 `main` 创建分支。若本机使用 `python3`，将命令里的 `python` 统一替换即可。
 
 ```sh
+git clone https://github.com/xiangbei-dot/bumi-real-robot-datasets.git
+cd bumi-real-robot-datasets
+git switch -c codex/my-skill-change
 python -m unittest discover -s tests -v
-python skills/bumi-real-robot-datasets/scripts/review_loop.py init --bundle <私有数据文件.json> --run-dir <私有运行目录>
+python skills/bumi-real-robot-datasets/scripts/review_loop.py --help
 ```
 
-替换命令中的两个私有路径。数据由代理按本批需求生成，不能从程序测试复制。然后逐条、整例对照历史，填写运行目录里的`semantic-template.json`为`semantic-review.json`，按[操作说明](skills/bumi-real-robot-datasets/references/review-workflow.md)继续。模板故意为pending，不提供伪造的“全部通过”默认文件。
+测试使用合成数据，不需要机器人、飞书账号或真实评测记录。开发时请明确让 Codex 读取当前分支的 [SKILL.md](skills/bumi-real-robot-datasets/SKILL.md)。已安装的个人副本不会随仓库切换分支而更新。
 
-公开中间bundle与目标平台JSON分开；上传飞书或评测平台须用户授权并适配其当前导入器，确保逐Turn维度及N/A确实控制评分。本次未改任何平台评分器。默认表格只有“数据集”和“规则字典”，数据集14列，保留“考察维度”并保留四列按需考点和一列固定的“人工评分”标记，不增加五列分数。
+### 模块地图
 
-v1历史数据仍可按旧约束检查／展示，以保留旧运行证据；不会自动套用v3。旧数据须逐Turn补选维度和改写考点，使用新运行或revise保留历史，不静默转换或覆盖。
+**Codex** 生成话术、判断语义、分析反馈并修订数据。**Python** 检查可确定的约束、保存版本、抽样并提供本机审核页。**人工** 判断真实感和现场可执行性。单独运行 Python 命令不会生成新话术或启动后台模型。
 
-## 隐私与许可
+| 想改什么 | 从哪里开始 | 改完重点验证 |
+| --- | --- | --- |
+| 生成流程、话术和场景 | [总控入口](skills/bumi-real-robot-datasets/SKILL.md) · [生成指引](skills/bumi-real-robot-datasets/references/generation-brief.md) · [语义复核](skills/bumi-real-robot-datasets/references/checking-guide.md) | 生成和检查是否采用同一要求。换一种机器人回复后，下一句是否仍然自然。 |
+| 字段、维度、评分口径 | [字段约定](skills/bumi-real-robot-datasets/references/dataset-rules.md) · [中间格式](skills/bumi-real-robot-datasets/references/bundle-format.md) · [v10 判分](skills/bumi-real-robot-datasets/references/robot-judge-v10.md) | 核对 `row_fields`、`criteria_for`、审核页和导出映射，保留旧版本读取能力。 |
+| 工具、记忆和调用依赖 | [工具取证](skills/bumi-real-robot-datasets/references/tool-evidence.md) · [quality.py](skills/bumi-real-robot-datasets/scripts/quality.py) | 工具变更先更新本批 `tool_catalog` 和 `assertions`。通用校验再看 `check_bindings`、`memory_trace`。 |
+| 新增检查或人工经验 | [质量规则](skills/bumi-real-robot-datasets/references/quality-rules.json) · [共享经验](skills/bumi-real-robot-datasets/references/learned-rules.json) · [反馈处理](skills/bumi-real-robot-datasets/references/feedback-learning.md) | JSON 描述规则。需要程序自动拦截时，还要实现检查逻辑和回归测试。 |
+| 抽样、提交、恢复 | [review_loop.py](skills/bumi-real-robot-datasets/scripts/review_loop.py) · [抽样测试](tests/test_review_sampling.py) | 从 `sample_run`、`submit_feedback`、`revise_run` 入手。复查项与新题共用名额，已通过项不重复抽。 |
+| 审核页和草稿 | [页面与服务](skills/bumi-real-robot-datasets/scripts/review_loop.py) · [浏览器脚本](skills/bumi-real-robot-datasets/scripts/review.js) | 核对 `review_html`、`serve_review` 和 `save_draft`。验证刷新恢复、过期提交和重复提交。 |
 
-仓库仅包含规则、程序及合成资料。实际人员、记忆、工具内网来源、日志、工作目录和凭据都留在私有运行目录，默认被Git忽略。脚本不连接机器人、不变更权限、不重启服务、不发送数据给外部服务。
+### 扩展示例
 
-许可证待项目所有者选择后再添加。公开仓库的可见性与开源许可是不同事项，见[GitHub许可说明](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)。
+**假设要改进动作交互检查，防止现场人员被要求核对内部参数。** 仓库中已有这组检查，可以先运行下面的测试，再照此方法扩展其他规则。
 
-用户明确要求跳过本次抽检时，仍须全量检查与当前语义复核，使用工作流中的finalize命令记录用户依据；不生成抽样或人工通过。判分规则见Skill的references/judge-rules.md。
+```sh
+python -m unittest discover -s tests -p "test_observation.py" -v
+```
+
+| 输入的动作考点 | 预期处理 | 原因 |
+| --- | --- | --- |
+| “核对 `checkpoint_id`。” | 阻止进入抽检 | 断点编号只能查日志，不能让观察者目测。 |
+| “在 40 厘米处停住。” | 提示复核测量条件 | 有标线时可以观察，缺少参照时不能确认精确距离。 |
+| “到蓝色标线处停住。” | 允许通过这项检查 | 现场已布设标线时，观察者可以直接记录停靠位置。 |
+
+扩展时按下面的顺序操作。
+
+1. **先写反例。** 在 [test_observation.py](tests/test_observation.py) 增加此前漏检的合成输入，再加一条应放行的相近表达。先运行单文件测试，确认失败原因符合预期。
+2. **决定由谁判断。** 证据充分的错误放在 `quality.py` 的 `check_points`，通过 `issue` 返回规则编号、轮次与原文。依赖现场条件的候选放在 `review_prompts`，供 Codex 复核。自然度等语义问题写进检查指引。
+3. **同步生成和检查。** 先看现有规则能否补强。新增通用经验时分配唯一的 `LR` 编号，填写适用范围、生成要求、检查判据、脱敏来源和合成正反例。仅本批有效的身份、设备和比例留在本批配置中。
+4. **复跑测试。** 确认错误会被挡住、边界情况有提示、合法输入仍能通过，再跑完整测试。检查结果能否定位到具体轮次和考点。
+
+### 复跑与提交
+
+**有自己的数据时**，让 Codex 按[中间格式](skills/bumi-real-robot-datasets/references/bundle-format.md) 把数据整理为 `private/input.json`。下例使用尚不存在的运行目录 `runs/batch-a`。已有批次先用 `status`，不要重复初始化。
+
+```sh
+python skills/bumi-real-robot-datasets/scripts/review_loop.py init --bundle private/input.json --run-dir runs/batch-a
+python skills/bumi-real-robot-datasets/scripts/review_loop.py check --run-dir runs/batch-a
+python skills/bumi-real-robot-datasets/scripts/review_loop.py status --run-dir runs/batch-a
+```
+
+第一次 `check` 可能返回退出码 `2`。先读 `runs/batch-a/check-report.md`。若有 `SEM01`，请让 Codex 根据 `semantic-template.json` 逐轮复核原文、考点、依赖和历史候选，保存为 `semantic-review.json`。不要把模板批量改成通过。
+
+| 当前状态 | 下一步 |
+| --- | --- |
+| `checking` | 修正阻断项，完成当前版本的语义复核，再用 `sample` 抽样。 |
+| `awaiting_review` | 用 `serve` 打开当前批次。服务仅监听本机，正式提交后退出。 |
+| `needs_revision` | 逐条记录失败原因、影响范围和规则编号，使用 `revise` 提交修订，重新全检。 |
+| `completed` | 查看 `final-report.md` 和实际覆盖范围，保留原始记录。 |
+
+```sh
+python skills/bumi-real-robot-datasets/scripts/review_loop.py sample --run-dir runs/batch-a --semantic-review runs/batch-a/semantic-review.json
+python skills/bumi-real-robot-datasets/scripts/review_loop.py serve --run-dir runs/batch-a
+```
+
+规则、提示词和检查器会随审核批次保存快照。规则发生变化时，待审或已完成的运行可用 `refresh` 说明原因并重开。已有人工问题时先用 `revise`，保留原反馈与修订差异。不要手改 `state.json`。完整命令和修复记录格式见[审核工作流](skills/bumi-real-robot-datasets/references/review-workflow.md)。
+
+**提交前**运行 `python -m unittest discover -s tests -v` 和 `git diff --check`。行为变更在 PR 中附上失败用例、修复结果与影响范围，独立审查后再合入 `main`。详见[贡献约定](CONTRIBUTING.md)和[测试记录](TESTING.md)。
+
+## 数据与许可
+
+- 真实话术、个人记忆、录音、日志、凭据及运行目录保留在私有位置。仓库默认忽略 `private/` 和 `runs/`。提交前检查暂存内容，测试和示例只使用合成数据。
+- 项目尚未指定开源许可证。访问仓库不等于获得公开分发授权。
