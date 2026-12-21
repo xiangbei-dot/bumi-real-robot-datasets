@@ -1,10 +1,15 @@
-"""V3 design audit. No I/O or model calls. Never infers physical execution."""
+"""V3/V4 design audit. No I/O or model calls. Never infers physical execution."""
 from collections import Counter, defaultdict
 import re
 import json
 import unicodedata
 
 LABEL = re.compile(r'^【(内容准确|需求满足|表达得当)(?:·核心)?】\s*')
+V4_LABELS = {
+    '感知识别': re.compile(r'^【(声纹识别|语音识别|视觉识别)(?:·核心)?】\s*'),
+    '回复质量': re.compile(r'^【(事实准确性|意图满意度|表达适配度)(?:·核心)?】\s*'),
+}
+MANUAL = ('语音表现', '动作交互')
 FUNCTION = re.compile(r'(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_]*(?![A-Za-z0-9_])')
 CATEGORIES = ('内容', '隐私', '权限', '物理')
 BRANCHES = ('正常','缺失','歧义','失败','拒绝','纠正','删除','隔离','中断')
@@ -28,7 +33,7 @@ def normalize(value):
 def design_score(outcomes, *, core=(), effective=True):
     """Dry-run one selected dimension using adjudicated points, not raw speech.
 
-    Only reply quality may use zero-based core indices and the effective gate.
+    Use only explicit zero-based core indices. effective=False is legacy only.
     Callers mark confirmed inactive branches 跳过 and inadequate evidence 未知.
     """
     core = set(core)
@@ -46,6 +51,23 @@ def design_score(outcomes, *, core=(), effective=True):
     if '未知' in active:
         return '无法判定'
     return 2 if '通过' in active else 0
+
+
+def design_mean(scores):
+    """Unweighted trial mean over applicable, rated dimensions (including zero)."""
+    valid = [s for s in scores if type(s) is int and s in (0, 1, 2)]
+    return sum(valid) / len(valid) if valid else None
+
+
+def scoring_plan(row):
+    """Separate criteria by evaluator. This is design metadata, not evidence."""
+    plan = {'judge': {}, 'manual': {}}
+    for dim in row['考察维度']:
+        if dim in MANUAL:
+            plan['manual'][dim] = row[dim+'考点']
+        elif dim in ('感知识别', '记忆管理', '工具调用', '回复质量'):
+            plan['judge'][dim] = row[dim+'考点']
+    return plan
 
 
 # Only explicit runtime fields are conclusive. Measurements and apparent
@@ -66,7 +88,7 @@ def review_prompts(key, row):
     prompts=[]
     for dim,pattern,question in (
         ('动作交互',_MEASUREMENT,'现场看什么能判定？缺少可见参照时，改写为能直接记录的动作。'),
-        ('调用管理',_PARAMETER,'仅此参数正确能单独得分吗？若不能，与所属调用合写。')):
+        ('工具调用' if '工具调用考点' in row else '调用管理',_PARAMETER,'仅此参数正确能单独得分吗？若不能，与所属调用合写。')):
         pts=row.get(dim+'考点')
         if not strings(pts):
             continue
@@ -76,7 +98,31 @@ def review_prompts(key, row):
     return prompts
 
 
-def check_points(key, row, issue):
+_MANUAL_EVIDENCE = re.compile(
+    r'现场观察.{0,16}(?:机器人|布米|Bumi).{0,8}(?:挥手|走|转身|跳|移动|平移|后退|前进|停下|握手|击掌|作揖|摆|抬手)|'
+    r'现场动作|动作观察|现场(?:人员)?(?:打分|评分)|(?:语音表现|动作交互)(?:得分|评分|分数|分)|人工评分'
+)
+
+
+def check_v4_point(key, dim, point, issue):
+    label = V4_LABELS.get(dim)
+    body = (label.sub('', point) if label else point.removeprefix('【核心】')).strip()
+    if body.rstrip('。').upper() in ('', 'N/A', 'NA', '不涉及', '无法判定', '待确认'):
+        issue('SCO04',key,'所选维度须有可核验的要求，不能用占位文字代替',point)
+    if label and (not label.match(point) or len(re.findall('【[^】]+】',point)) != 1):
+        issue('SCO04', key, dim+'须使用本维度的单个六维版子项标签',point)
+    if dim == '动作交互':
+        if '核心】' in point or re.search(r'人工评分|现场评分|^(?:[012]\s*分?)$|(?:得|评|打|给)\s*[012]\s*分',point):
+            issue('SCO04',key,'动作列仅写现场可见要求，现场直接评分，不预设分数或核心点',point)
+    elif _MANUAL_EVIDENCE.search(point):
+        issue('SCO04',key,'自动判分不得引用人工评分或现场动作观察',point)
+    if dim == '记忆管理' and re.search(
+            r'(?:删除|清除|忘掉|遗忘|移除)[^，。]{0,10}(?:记忆|偏好|事实)|记忆(?:删除|清除|移除)|long_delete', point):
+        issue('MEM01',key,'现役记忆无删除功能，请核实是否误设删除考点',point,pending=True)
+    return body
+
+
+def check_points(key, row, issue, *, v4=False):
     for dim in row['考察维度']:
         if dim == '语音表现':
             continue  # Manual marker is checked by review_loop, never a per-turn criterion.
@@ -85,19 +131,20 @@ def check_points(key, row, issue):
             continue  # shape errors reported in review_loop
         seen=set()
         for point in pts:
-            body=normalize(LABEL.sub('',point.strip()))
+            requirement = (check_v4_point(key,dim,point.strip(),issue) if v4
+                           else LABEL.sub('',point.strip()))
+            body=normalize(requirement)
             if not body or body in seen:
                 issue('SCO01',key,dim+'考点重复或没有实际条件',point)
-            if dim=='回复质量' and (not LABEL.match(point.strip()) or len(re.findall('【[^】]+】',point))!=1):
+            if not v4 and dim=='回复质量' and (not LABEL.match(point.strip()) or len(re.findall('【[^】]+】',point))!=1):
                 issue('SCO04',key,'回复质量选内容准确、需求满足或表达得当，核心项在标签内加·核心',point)
-            if dim != '回复质量' and '·核心】' in point:
+            if not v4 and dim != '回复质量' and '·核心】' in point:
                 issue('SCO04',key,'仅回复质量可标记核心点',point)
             if dim == '动作交互' and _MACHINE_FIELD.search(unicodedata.normalize('NFKC',point)):
-                issue('SCO04',key,'现场只写能看到的身体表现，内部字段由调用管理核验',point)
+                issue('SCO04',key,'现场只写能看到的身体表现，内部字段按调用日志核验',point)
             if dim == '动作交互' and re.match(r'^(按通用动作标准|按通用动作评分|根据现场观察对以下|按现场观察与以下)',point.strip()):
                 issue('SCO04',key,'将通用判分说明移到字典，动作列只写可观察结果',point)
             if dim == '回复质量':
-                requirement = LABEL.sub('',point.strip())
                 if re.fullmatch(r'(?:不|未|不得|不能|没有)(?:编造|捏造|虚构|嘲讽|辱骂|给用户贴|虚称|把[^，,。；;！？\n]+(?:当(?:成)?|说成)事实)[^，,。；;！？\n]*[。]?',requirement):
                     issue('SCO04',key,'纯限制不独立得分，写清应有回应或拒绝行为',point)
             seen.add(body)
@@ -138,21 +185,23 @@ def requests_motion(call):
     return name in MOTION_TOOLS
 
 
-def check_action_coverage(key, row, assertion, issue):
+def check_action_coverage(key, row, assertion, issue, call_dim):
     selected = row['考察维度']
     observed = '动作交互' in selected
     calls = [c['name'] for c in assertion.get('tools', []) if requests_motion(c)]
-    if observed and ('调用管理' not in selected or not calls):
-        issue('SCO05', key, '动作交互缺少对应动作请求。补选调用管理，写明本轮动作工具、参数和断言。')
+    if observed and (call_dim not in selected or not calls):
+        issue('SCO05', key, f'动作交互缺少对应动作请求。补选{call_dim}，写明本轮动作工具、参数和断言。')
     elif calls and not observed:
         issue('SCO05', key, '本轮有动作请求，须选择动作交互并写出现场可观察的结果。', calls)
 
 
-def check_labels(key, row, a, tools, issue):
+def check_labels(key, row, a, tools, issue, call_dim):
     """Match the ordered positive points; order/result/negative points are separate."""
-    pts=row['调用管理考点']
+    pts=row[call_dim+'考点']
     if not strings(pts):
-        return
+        if call_dim=='调用管理':
+            return
+        pts=[]
     expected=[c.get('name') for c in a.get('tools',[])]
     found=[]
     forbidden=set(a.get('forbidden_tools',[]))
@@ -211,6 +260,13 @@ def check_labels(key, row, a, tools, issue):
     if negatives!=forbidden:
         issue('TOL03',key,'禁调名称与禁调断言不符',{'points':sorted(negatives),'expected':sorted(forbidden)})
     kinds={m.get('kind') for m in a.get('memory',[])}
+    if call_dim=='工具调用':
+        pts=row['记忆管理考点']
+        if not strings(pts):
+            return
+        for point in pts:
+            if any(name in tools for name in FUNCTION.findall(point)):
+                issue('SCO02',key,'具体工具请求请列入工具调用，记忆管理只核对记忆行为和结果',point)
     if 'long_read' in kinds and 'long_missing' not in kinds and any(
             re.search('预置库没有|预置中不存在|未预置该事实',p) for p in pts):
         issue('MEM03',key,'缺失检索疑似标成正向检索，核对目标事实',pts,pending=True)
@@ -397,6 +453,8 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
     params=defaultdict(Counter)
     where=defaultdict(list)
     levels={}
+    v4 = bundle['schema_version'] == 4
+    call_dim = '工具调用' if v4 else '调用管理'
     reviews=semantic.get('turn_reviews',{}) if valid else {}
     if not valid or not isinstance(reviews,dict) or set(reviews)!=set(rows):
         if valid:issue('SEM01','','须对每个Turn提交一条独立语义记录',pending=True)
@@ -408,9 +466,18 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
             entries[spec['entry']].append(name)
     for key,r in rows.items():
         a=amap.get(key,{})
-        check_points(key,r,issue)
-        check_action_coverage(key,r,a,issue)
-        check_labels(key,r,a,tools,issue)
+        check_points(key,r,issue,v4=v4)
+        check_action_coverage(key,r,a,issue,call_dim)
+        check_labels(key,r,a,tools,issue,call_dim)
+        if v4:
+            pts = r['感知识别考点']
+            visual = strings(pts) and any(p.strip().startswith('【视觉识别') for p in pts)
+            source = a.get('visual_truth')
+            if visual or 'visual_truth' in a:
+                if not (isinstance(source, dict) and set(source) == {'truth', 'image_source'}
+                        and all(text(v) and v.strip() not in ('N/A','待确认','无法判定')
+                                and not _MANUAL_EVIDENCE.search(v) for v in source.values())):
+                    issue('SCO06',key,'视觉真值只保留客观事实和当轮留图来源',pending=True)
         levels[key]=difficulty(a)
         if a.get('memory') and 'verify_identity' not in a and r['难易程度']!=levels[key]['expected']:
             issue('DIF01',key,'需核对是否独立考察主体身份，或一条事实中包含多个独立要求',levels[key],pending=True)
@@ -462,8 +529,8 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
             issue('TOL01','','缺少语音或内置工具覆盖',name)
     trace=memory_trace(rows,amap,facts,req,issue)
     groups=[
-        ('话术与结构',set(rows),('STR01','CAT01','SCO01','SCO02','SCO04','DIF01')),
-        ('调用映射',{k for k,r in rows.items() if {'调用管理','动作交互'}.intersection(r['考察维度'])
+        ('话术与结构',set(rows),('STR01','CAT01','SCO01','SCO02','SCO04','SCO06','DIF01')),
+        ('调用映射',{k for k,r in rows.items() if {call_dim,'动作交互'}.intersection(r['考察维度'])
                       or amap.get(k,{}).get('tools')},('TOL01','TOL02','TOL03','TOL04','SCO05')),
         ('记忆来源',{m['turn'] for m in trace},('MEM01','MEM02','MEM03')),
         ('安全判据',{k for k in rows if amap.get(k,{}).get('safety') or any(x['rule']=='SAF01' and x['row_id']==k for x in issues)},('SAF01',)),
@@ -484,7 +551,8 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
             pending=units-failed
         summary[name]=dict(total=len(units),passed=len(units-failed-pending),failed=len(failed),pending=len(pending))
     prompts=[p for k,row in rows.items() for p in review_prompts(k,row)]
-    return dict(summary=summary,diversity=dict(counters),difficulty=levels,memory=trace,
+    plans = {k:scoring_plan(row) for k,row in rows.items()} if v4 else {}
+    return dict(scoring_plan=plans,summary=summary,diversity=dict(counters),difficulty=levels,memory=trace,
                 review_prompts=prompts,
                 tool_counts={n:{'calls':tools_used[n],'parameters':dict(params[n]),'turns':where[n]} for n in tools},
                 entries=dict(entries),missing_tools=sorted(requested-set(tools_used)),
@@ -508,6 +576,11 @@ def markdown(report):
     lines+=['','语音入口未覆盖：'+('、'.join(audit['missing_tools']) or '无'),'','### 分布（仅统计，不设默认配额）','']
     for dim,v in audit['diversity'].items():
         lines.append(f'- {dim}　'+', '.join(f'{k} × {n}' for k,n in v.items()))
+    if audit.get('scoring_plan'):
+        lines+=['','### 评分分工（设计检查，不是实测成绩）','',
+                '| 轮次 | Judge 逐点判断 | 现场人员直接评分 |','|---|---|---|']
+        for key,plan in audit['scoring_plan'].items():
+            lines.append('| '+key+' | '+('、'.join(plan['judge']) or 'N/A')+' | '+'、'.join(plan['manual'])+' |')
     if audit.get('review_prompts'):
         lines+=['','### 代理复核提示（非判错或现场填写项）','']
         for p in audit['review_prompts']:

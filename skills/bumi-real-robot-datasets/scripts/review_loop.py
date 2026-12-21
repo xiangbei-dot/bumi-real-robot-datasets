@@ -27,6 +27,7 @@ quality = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(quality)
 
 DIMENSIONS = ('感知理解', '工具调用', '回复质量', '语音表现', '动作交互')
+V4_DIMENSIONS = ('感知识别', '记忆管理', '工具调用', '回复质量', '语音表现', '动作交互')
 V3_DIMENSIONS = ('感知理解', '调用管理', '回复质量', '语音表现', '动作交互')
 FIELDS = ['Session', 'Turn', '一级场景', '二级场景', '对话文本', '难易程度',
           'ASR 必含词', '预期说话人', '考察维度', '评测考点']
@@ -123,22 +124,24 @@ def row_ids(bundle):
 
 def is_v2(bundle):
     """Dimension-scoped formats (v2 and newer); v1 remains historical."""
-    return bundle.get('schema_version') in (2, 3)
+    return bundle.get('schema_version') in (2, 3, 4)
 
 
 def dimensions(bundle):
+    if bundle.get('schema_version') == 4:
+        return V4_DIMENSIONS
     return V3_DIMENSIONS if bundle.get('schema_version') == 3 else DIMENSIONS
 
 
 def criteria_for(bundle, row):
-    if bundle.get('schema_version') == 3:
-        return {d: row.get(d+'考点') for d in V3_DIMENSIONS}
+    if bundle.get('schema_version') in (3, 4):
+        return {d: row.get(d+'考点') for d in dimensions(bundle)}
     return row.get('评测考点', {})
 
 
 def row_fields(bundle):
-    if bundle.get('schema_version') == 3:
-        return FIELDS[:9] + [d+'考点' for d in V3_DIMENSIONS]
+    if bundle.get('schema_version') in (3, 4):
+        return FIELDS[:9] + [d+'考点' for d in dimensions(bundle)]
     return FIELDS if is_v2(bundle) else LEGACY_FIELDS
 
 
@@ -156,7 +159,7 @@ def semantic_template(bundle, batch_rules=None):
             'batch_rules_hash': digest(batch_rules or []), 'status': 'pending',
             'reviewer': '', 'reviewed_ids': [], 'findings': [],
             'instruction': '读取共享经验规则，逐条读全部当前话术、上下文、考点、来源及本批反馈。完成后填写reviewed_ids、结论和证据；不要伪造人工审核。'}
-    if bundle.get('schema_version')==3:
+    if bundle.get('schema_version') in (3,4):
         result['turn_reviews']={row_id(r):dict(intent='',branch='',evidence='',context='',criteria='',safety=[])
                                 for r in bundle['rows'] if valid_identity(r)}
     novelty = novelty_report(bundle)
@@ -184,7 +187,7 @@ def novelty_report(bundle):
               'history_sources':[], 'cross_batch_checked':False, 'candidates':[], 'errors':[]}
     if not active:return report  # Preserve legacy v1 evidence; not a novelty certification.
     if not isinstance(meta,dict):
-        report['errors'].append('v2/v3须声明novelty生成模式、历史对照范围和私有历史快照');return report
+        report['errors'].append('v2 及以上须声明novelty生成模式、历史对照范围和私有历史快照');return report
     mode,scope,history = meta.get('mode'),meta.get('history_scope'),meta.get('history')
     report.update(mode=mode,history_scope=scope,scope_note=meta.get('scope_note',''))
     if mode not in ('new','revision','regression','asr_rewrite'):
@@ -256,7 +259,7 @@ def check_novelty(bundle, semantic, report, issue):
     if not report['active']:return
     for error in report['errors']:issue('NOV01','',error)
     if report['errors']:return
-    fresh=bundle.get('schema_version')==3 and report['mode']=='new'
+    fresh=bundle.get('schema_version') in (3,4) and report['mode']=='new'
     if fresh and report['history_scope']=='unavailable':
         issue('NOV01','','全新批次未取得历史，跨批次查重未完成',pending=True)
     elif report['history_scope']=='unavailable':
@@ -373,7 +376,7 @@ def shape_problems(bundle):
             bad.append(f'rows[{i}]须为对象'); continue
         if not valid_identity(row):bad.append(f'rows[{i}]的Session或Turn无效')
         for key in row_fields(bundle)[2:]:
-            criterion_columns=[d+'考点' for d in V3_DIMENSIONS] if bundle.get('schema_version')==3 else []
+            criterion_columns=[d+'考点' for d in dimensions(bundle)] if bundle.get('schema_version') in (3,4) else []
             if key in row and key not in ['ASR 必含词','考察维度','评测考点']+criterion_columns and not isinstance(row[key], str):
                 bad.append(f'rows[{i}].{key}须为文本')
         if is_v2(bundle):
@@ -426,8 +429,8 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                        'message': message, 'evidence': evidence, 'blocking': blocking})
     if not isinstance(bundle, dict) or not isinstance(bundle.get('rows'), list) or not bundle['rows']:
         return {'blocking': True, 'issues': [{'rule': 'STR01', 'message': 'rows必须为非空数组', 'blocking': True}], 'checked_rounds': 0}
-    if type(bundle.get('schema_version')) is not int or bundle['schema_version'] not in (1,2,3):
-        return {'blocking':True,'issues':[{'rule':'STR01','message':'schema_version只支持1、2或3，新生成使用3','blocking':True}],'checked_rounds':len(bundle['rows'])}
+    if type(bundle.get('schema_version')) is not int or bundle['schema_version'] not in (1,2,3,4):
+        return {'blocking':True,'issues':[{'rule':'STR01','message':'新生成使用 schema_version=4，旧版仅支持 1、2、3','blocking':True}],'checked_rounds':len(bundle['rows'])}
     malformed = shape_problems(bundle)
     if malformed:
         for message in malformed:issue('STR01', '', message)
@@ -471,15 +474,20 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         if is_v2(bundle):
             selected=row['考察维度'];criteria=criteria_for(bundle,row);names=dimensions(bundle)
             if not selected or len(selected)!=len(set(selected)) or set(selected)-set(names):
-                issue('SCO02',identity,'考察维度须为至少一个有效且不重复的五维名称')
-            if set(criteria)!=set(names):issue('SCO02',identity,'评测考点须明确包含五维，未选填N/A')
-            if bundle['schema_version']==3:
+                issue('SCO02',identity,'考察维度须为至少一个有效且不重复的维度名称')
+            if set(criteria)!=set(names):issue('SCO02',identity,'评测考点须明确包含全部维度，未选填N/A')
+            if bundle['schema_version'] in (3,4):
+                if bundle['schema_version'] == 4:
+                    if any(k in row for k in ('感知理解考点','调用管理考点','感知理解','调用管理')):
+                        issue('SCO02',identity,'六维数据禁止混用旧版感知理解或调用管理列')
+                    for k in set(row)-set(row_fields(bundle)):
+                        issue('SCO04' if k.startswith('动作') else 'SCO02',identity,'仅保留 15 列，不预填成绩或观察',k)
                 if '语音表现' not in selected:issue('SCO04',identity,'语音表现每轮必评，不能为N/A')
                 if any(isinstance(k,str) and k.startswith('语音') and k!='语音表现考点' for k in row):
                     issue('SCO04',identity,'飞书语音表现应映射为唯一标记字段，不附带语音分数或观察')
                 if criteria.get('语音表现') != ['人工评分']:
                     issue('SCO04',identity,'语音表现列固定为人工评分，不能预填分数、观察或逐题考点')
-                if '评测考点' in row:issue('SCO02',identity,'v3须用五个维度列，不保留合并考点列')
+                if '评测考点' in row:issue('SCO02',identity,'须使用独立维度列，不保留合并考点列')
             for d in names:
                 points=criteria.get(d)
                 if d not in selected:
@@ -487,7 +495,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                 elif (not isinstance(points,list) or not points
                       or any(not isinstance(p,str) or not p.strip() or p.strip() in ('N/A','无法判定') for p in points)):
                     issue('SCO02',identity,'选中维度须有非空考点列表，不得填N/A',d)
-            if '客观考点' in row or '主观考点' in row:issue('SCO02',identity,'v2/v3不再使用主观/客观考点列')
+            if '客观考点' in row or '主观考点' in row:issue('SCO02',identity,'v2 及以上不再使用主观/客观考点列')
         member = req.get('member_speaker')
         if member and row['预期说话人'] not in (member, req.get('visitor_label', '未登记访客')):
             issue('HUM01', identity, '说话人与本批登记主体／访客不符')
@@ -528,7 +536,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         graph = dependency_graph(bundle)
         for identity, deps in graph.items():
             for dep in deps:
-                if dep in graph and positions[dep]>=positions[identity] and bundle['schema_version']==3:
+                if dep in graph and positions[dep]>=positions[identity] and bundle['schema_version'] in (3,4):
                     issue('STR01',identity,'依赖须早于本轮',dep)
                 if dep not in graph:issue('STR01', identity, '依赖轮次不存在', dep)
         # A topological elimination detects cycles without recursion depth limits.
@@ -558,19 +566,26 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         memories = assertion.get('memory', []); calls = assertion.get('tools', [])
         if not isinstance(memories, list) or not isinstance(calls, list):issue('SCO01', identity, 'memory/tools须为数组');continue
         if is_v2(bundle):
-            call_dimension='调用管理' if bundle['schema_version']==3 else '工具调用'
-            tool_selected=call_dimension in row['考察维度']
-            has_assertions=bool(memories or calls or assertion.get('forbidden_tools'))
-            if tool_selected and not has_assertions:
-                issue('SCO01',identity,call_dimension+'考点尚未映射到真实工具/内部记忆/禁调断言',pending=True)
-            if has_assertions and not tool_selected:
-                issue('SCO02',identity,'未选'+call_dimension+'维度，不得设置工具或记忆评分断言')
+            if bundle['schema_version'] == 4:
+                bindings = {'记忆管理': bool(memories),
+                            '工具调用': bool(calls or assertion.get('forbidden_tools'))}
+            else:
+                dim = '调用管理' if bundle['schema_version'] == 3 else '工具调用'
+                bindings = {dim: bool(memories or calls or assertion.get('forbidden_tools'))}
+            for dim, present in bindings.items():
+                if dim in row['考察维度'] and not present:
+                    issue('SCO01',identity,dim+'缺少对应的结构化断言',pending=True)
+                if present and dim not in row['考察维度']:
+                    issue('SCO02',identity,'存在对应断言，须选择'+dim+'并填写考点')
         if memories and row['一级场景'] != req.get('memory_scenario', '个性化记忆'):
             issue('CAT01', identity, '长期／短期记忆专项须归记忆场景')
         for memory in memories:
-            if not isinstance(memory, dict) or memory.get('kind') not in (MEMORY_KINDS | ({'long_missing'} if bundle['schema_version']==3 else set())):
+            if not isinstance(memory, dict) or memory.get('kind') not in (MEMORY_KINDS | ({'long_missing'} if bundle['schema_version'] in (3,4) else set())):
                 issue('MEM01', identity, '未知记忆类型'); continue
             kind = memory['kind']; owner = memory.get('owner'); fact = memory.get('fact')
+            if bundle['schema_version'] == 4 and kind == 'long_delete':
+                issue('MEM01',identity,'当前版本不支持记忆删除，不生成删除任务')
+                continue
             if not owner or not fact:issue('MEM01', identity, '记忆须指定主体与事实ID')
             if kind != 'isolation' and owner != row['预期说话人']:issue('MEM01', identity, '记忆主体与当前说话人不符')
             if kind not in ('isolation','long_missing'):positive.add(identity)
@@ -627,11 +642,11 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     if ratio is not None:
         if type(ratio) not in (int, float) or not 0 <= ratio <= 1:issue('STR02', '', '覆盖比例须在0到1之间')
         elif len(positive) / len(rows) < ratio:issue('STR02', '', '记忆或工具正向覆盖未达到本批比例', {'actual': len(positive)/len(rows), 'required': ratio})
-    if req.get('cover_all_voice_tools') and bundle['schema_version']!=3:
+    if req.get('cover_all_voice_tools') and bundle['schema_version'] not in (3,4):
         missing = {k for k,v in tools.items() if isinstance(v, dict) and v.get('entry') == 'voice'} - covered
         if missing:issue('TOL01', '', '存在未覆盖的普通语音工具', sorted(missing))
 
-    coverage,balance=dimension_stats(list(by_id.values()),dimensions(bundle),bundle['schema_version']==3) if is_v2(bundle) and by_id else ({},{})
+    coverage,balance=dimension_stats(list(by_id.values()),dimensions(bundle),bundle['schema_version'] in (3,4)) if is_v2(bundle) and by_id else ({},{})
     if coverage:
         spread=req.get('max_dimension_spread')
         if spread is not None:
@@ -667,7 +682,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     novelty = novelty_report(bundle)
     check_novelty(bundle,semantic,novelty,issue)
     audit={}
-    if bundle['schema_version']==3 and len(by_id)==len(rows):
+    if bundle['schema_version'] in (3,4) and len(by_id)==len(rows):
         audit=quality.run(bundle,by_id,facts,semantic,valid_semantic,issue,issues)
         for x in issues:
             if x['row_id'] in by_id:
@@ -904,7 +919,7 @@ def sample_run(run, semantic):
         if type(size) is not int or not 1<=size<=200:raise LoopError('sample_size须为1—200，默认20')
         number=len(state['batches'])+1;identity=f'batch-{number:03d}'
         failed=failed_review_ids(state,ids)
-        if bundle['schema_version']==3:
+        if bundle['schema_version'] in (3,4):
             mapping={row_id(r):r for r in bundle['rows']}
             for key in failed:
                 source=state['reviews'][key]['batch_id']
@@ -1009,7 +1024,7 @@ def revise_run(run, bundle, resolution=None):
     with run_lock(run) as run:
         state,old=load_run(run)
         if state['stage'] not in ('needs_revision','checking'):raise LoopError('当前阶段不可静默修订，请先完成人工提交')
-        if old['schema_version']==3 and (not isinstance(bundle,dict) or bundle.get('schema_version')!=3):
+        if old['schema_version'] in (3,4) and (not isinstance(bundle,dict) or bundle.get('schema_version')!=old['schema_version']):
             raise LoopError('不能通过降级格式绕过检查')
         report=check_bundle(bundle)
         if any(x['rule']=='STR01' for x in report['issues']):raise LoopError('修订的基本结构无效')
@@ -1022,7 +1037,7 @@ def revise_run(run, bundle, resolution=None):
                 raise LoopError('须记录上批反馈、全量同类排查范围、修复摘要及本批新增规则')
             if any(not isinstance(r,dict) or not r.get('description') or not r.get('evidence') for r in resolution['rules']):
                 raise LoopError('新增检查规则须有描述及人工反馈依据')
-            if old['schema_version']==3:
+            if old['schema_version'] in (3,4):
                 repairs=resolution.get('repairs')
                 latest=read_json(run/'feedback'/f"{state['batches'][-1]}.json")
                 failed={x['id']:x['note'] for x in latest['entries'] if x['result']=='fail'}
@@ -1147,8 +1162,12 @@ def review_html(run, token, nonce='preview'):
             criterion_html='<p>考察维度：'+esc('、'.join(row['考察维度']))+'</p><strong>评测考点</strong>'
             for d in dimensions(bundle):
                 points=criteria_for(bundle,row)[d]
-                if bundle['schema_version']==3 and d=='语音表现' and points==['人工评分']:
+                if bundle['schema_version'] in (3,4) and d=='语音表现' and points==['人工评分']:
                     criterion_html+='<p><strong>语音表现：人工评分</strong>（实测时由人直接选 2、1 或 0 分，备注选填）</p>'
+                    continue
+                if bundle['schema_version']==4 and d=='动作交互' and points!='N/A':
+                    criterion_html+='<p><strong>动作交互：人工评分</strong>（按现场表现直接评整维，以下为观察提示）</p>'
+                    criterion_html+='<ul>'+''.join('<li>'+esc(p)+'</li>' for p in points)+'</ul>'
                     continue
                 criterion_html+=('<p>'+esc(d)+'：N/A</p>' if points=='N/A' else
                                  '<p><strong>'+esc(d)+'</strong></p><ol>'+''.join('<li>'+esc(p)+'</li>' for p in points)+'</ol>')

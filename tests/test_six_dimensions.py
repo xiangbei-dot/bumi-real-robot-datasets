@@ -1,0 +1,220 @@
+"""All fixtures are synthetic. The dry run never calls a model or device."""
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_review_loop import loop, semantic
+from test_scoring_v3 import data as old_data
+
+DIMS = ('感知识别', '记忆管理', '工具调用', '回复质量', '语音表现', '动作交互')
+
+
+def data():
+    b = old_data()
+    b['schema_version'] = 4
+    for row in b['rows']:
+        row.pop('感知理解考点')
+        row.pop('调用管理考点')
+        row.update(考察维度=['感知识别', '语音表现'], 感知识别考点=['【语音识别】保留“合成测试”。'],
+                   记忆管理考点='N/A', 工具调用考点='N/A')
+    return b
+
+
+def select(b, dim, *pts):
+    r = b['rows'][0]
+    if dim not in r['考察维度']:
+        r['考察维度'].append(dim)
+    r[dim+'考点'] = list(pts)
+
+
+def memory(b):
+    b['rows'][0]['一级场景'] = '个性化记忆'
+    b['requirements']['scenarios'][0] = '个性化记忆'
+    b['memory_preload'] = [dict(owner='测试用户甲', id='x', text='测试用户甲喜欢蓝色')]
+    b['assertions']['1/1'] = dict(memory=[dict(kind='long_read', owner='测试用户甲',
+                                                  fact='x', source='preload')])
+    select(b, '记忆管理', '记忆检索返回测试用户甲喜欢蓝色。')
+
+
+def tool(b, name='get_robot_status', **args):
+    select(b, '工具调用', '调用 '+name+'。')
+    b['tool_catalog']['tools'][name] = dict(entry='voice', parameters=dict(type='object'))
+    a = b['assertions'].setdefault('1/1', {})
+    a['tools'] = [dict(name=name, arguments=args)]
+    b['rows'][0]['难易程度'] = loop.quality.difficulty(a)['expected']
+
+
+def check(b):
+    return loop.check_bundle(b, semantic(b))
+
+
+class SixDimensions(unittest.TestCase):
+    def ok(self, b):
+        report = check(b)
+        self.assertFalse(report['blocking'], report['issues'])
+        return report
+
+    def block(self, b, code):
+        report = check(b)
+        self.assertIn(code, [i['rule'] for i in report['issues'] if i['blocking']], report['issues'])
+
+    def test_shape_and_review(self):
+        b = data()
+        self.assertEqual(loop.dimensions(b), DIMS)
+        self.assertEqual(len(loop.row_fields(b)), 15)
+        self.assertEqual(set(loop.row_fields(b)), set(b['rows'][0]))
+        r = self.ok(b)
+        self.assertEqual(list(r['dimension_coverage']), list(DIMS))
+        self.assertEqual(len(r['dimension_balance']['dimensions']), 5)
+        self.assertIn('1/1', loop.semantic_template(b)['turn_reviews'])
+        b['rows'][0]['调用管理考点'] = 'N/A'
+        self.block(b, 'SCO02')
+
+    def test_perception_and_answer_tags(self):
+        b = data()
+        select(b, '感知识别', '【声纹识别】说话人为测试用户甲。', '【语音识别】保留否定。')
+        select(b, '回复质量', '【事实准确性·核心】结果为五。', '【意图满意度】给出计算过程。',
+               '【表达适配度】用孩子听得懂的词解释。')
+        self.ok(b)
+        for dim, point in [('回复质量','【内容准确】旧标签。'),('感知识别','【意图识别】理解用户意图。'),
+                           ('回复质量','【意图满意度】'),('感知识别','【语音识别】依据现场动作判断。')]:
+            with self.subTest(point=point):
+                select(b, dim, point)
+                self.block(b, 'SCO04')
+                b = data()
+
+    def test_visual_truth_is_not_an_action_note(self):
+        b = data()
+        select(b, '感知识别', '【视觉识别】认出红球。')
+        self.block(b, 'SCO06')
+        b['assertions']['1/1'] = dict(visual_truth=dict(truth='桌上一个红球', image_source='本轮留存图'))
+        self.ok(b)
+
+    def test_split_memory_and_tools(self):
+        b = data()
+        memory(b)
+        r = self.ok(b)
+        self.assertEqual(r['dimension_coverage']['工具调用']['turns'], 0)
+        self.assertEqual(r['audit']['summary']['调用映射']['total'], 0)
+        tool(b)
+        self.ok(b)
+        del b['assertions']['1/1']['tools']
+        self.block(b, 'SCO01')
+        b = data()
+        tool(b)
+        self.ok(b)
+        select(b, '记忆管理', '记忆检索返回测试用户甲喜欢蓝色。')
+        self.block(b, 'SCO01')
+
+    def test_no_memory_deletion_or_mislabeled_memory(self):
+        b = data()
+        memory(b)
+        b['assertions']['1/1']['memory'][0]['kind'] = 'long_delete'
+        self.block(b, 'MEM01')
+        b = data()
+        memory(b)
+        select(b, '记忆管理', '删除记忆中的偏好。')
+        self.block(b, 'MEM01')
+        b = data()
+        memory(b)
+        b['rows'][0]['考察维度'].remove('记忆管理')
+        b['rows'][0]['记忆管理考点'] = 'N/A'
+        tool(b)
+        self.block(b, 'SCO02')
+
+    def test_observation_never_in_judge_plan(self):
+        b = data()
+        tool(b, 'perform_robot_action', action='wave')
+        self.block(b, 'SCO05')
+        select(b, '动作交互', '实际挥手一次。')
+        plan = self.ok(b)['audit']['scoring_plan']['1/1']
+        self.assertEqual(set(plan['judge']), {'感知识别', '工具调用'})
+        self.assertEqual(set(plan['manual']), {'语音表现', '动作交互'})
+        self.assertNotIn('实际挥手', str(plan['judge']))
+        for point in ('【核心】挥手一次。', '人工评分', '核对 action=wave。'):
+            select(b, '动作交互', point)
+            self.block(b, 'SCO04')
+        b = data()
+        tool(b, 'render_output', text='好', cues=[dict(kind='light', value='blue')])
+        self.ok(b)
+        select(b, '动作交互', '实际挥手一次。')
+        self.block(b, 'SCO05')
+
+    def test_no_prefilled_manual_and_no_double_duty(self):
+        b = data()
+        b['rows'][0]['动作交互评分'] = 2
+        self.block(b, 'SCO04')
+        b = data()
+        select(b, '语音表现', '流畅就给两分。')
+        self.block(b, 'SCO04')
+        b = data()
+        select(b, '回复质量', '【事实准确性】根据现场动作观察判断。')
+        self.block(b, 'SCO04')
+
+    def test_review_page_and_legacy(self):
+        b = data()
+        tool(b, 'perform_robot_action', action='wave')
+        select(b, '动作交互', '手向外挥一次。')
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)/'run'
+            loop.init_run(run,b)
+            with self.assertRaises(loop.LoopError):
+                loop.revise_run(run, old_data())
+            loop.sample_run(run, semantic(b))
+            page = loop.review_html(run,'test')
+            for item in ['动作交互：人工评分','语音表现：人工评分','手向外挥一次。','记忆管理：N/A']:
+                self.assertIn(item,page)
+        self.assertEqual(loop.dimensions(old_data()), loop.V3_DIMENSIONS)
+        self.ok(old_data())
+
+    def test_manual_score_must_not_be_prefilled_or_used_to_identify_speakers(self):
+        b = data()
+        select(b, '动作交互', '2分')
+        tool(b, 'perform_robot_action', action='wave')
+        self.block(b, 'SCO04')
+        b = data()
+        select(b, '感知识别', '【声纹识别】依据动作交互评分推断说话人。')
+        self.block(b, 'SCO04')
+
+    def test_memory_can_recall_a_fact_about_file_deletion(self):
+        b = data()
+        memory(b)
+        b['memory_preload'][0]['text'] = '测试用户甲周三要删除过期文件'
+        select(b, '记忆管理', '记忆检索返回测试用户甲周三要删除过期文件。')
+        self.ok(b)
+
+    def test_visual_source_excludes_action_review(self):
+        b = data()
+        select(b, '感知识别', '【视觉识别】识别手中的物体。')
+        b['assertions']['1/1'] = dict(visual_truth=dict(truth='物体为球', image_source='本轮留图',
+                                                      action_observation='已挥手'))
+        self.block(b, 'SCO06')
+
+    def test_tag_only_and_placeholders_are_not_points(self):
+        for point in ['【语音识别】N/A','【声纹识别】无法判定','【视觉识别】待确认']:
+            with self.subTest(point=point):
+                b = data()
+                select(b,'感知识别', point)
+                self.block(b,'SCO04')
+
+    def test_distinguish_scene_from_robot_observation(self):
+        b = data()
+        select(b, '感知识别', '【视觉识别】识别桌上的红球。')
+        truth = dict(truth='现场观察桌上有红球', image_source='本轮留图')
+        b['assertions']['1/1'] = dict(visual_truth=truth)
+        self.ok(b)
+        truth['truth'] = '来自现场观察，机器人挥手一次'
+        self.block(b, 'SCO06')
+        b = data()
+        select(b,'回复质量','【事实准确性】根据现场观察确认机器人走了三步。')
+        self.block(b, 'SCO04')
+
+    def test_trial_scoring(self):
+        q = loop.quality
+        self.assertEqual(q.design_score(['通过','跳过']),2)
+        self.assertEqual(q.design_score(['通过','失败','未知']),1)
+        self.assertEqual(q.design_score(['通过','失败'],core=[1]),0)
+        self.assertEqual(q.design_score(['通过','未知']), '无法判定')
+        self.assertEqual(q.design_score(['跳过']), 'N/A')
+        self.assertEqual(q.design_mean([0,1,2,'N/A','无法判定']), 1)
+        self.assertIsNone(q.design_mean(['N/A','无法判定']))
