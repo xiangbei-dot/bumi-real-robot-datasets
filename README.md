@@ -56,7 +56,7 @@
 | 数量和范围 | 说明要多少轮、覆盖哪些场景、各占多少、哪些能力不测。**一个 Turn 是一句用户话术**，三轮用例占 3 个 Turn，归在同一个 Session 下。 |
 | 录制身份和环境 | 指定登记用户、访客由谁录制、设备初始状态、场地与可用的观察手段。例如验证回到起点，需要起点标线。 |
 | 工具和记忆 | 提供该版本语音入口可用的工具、参数、权限、记忆预置和短期窗口。缺失的条件列为待确认，不凭工具名称猜测能力。 |
-| 历史与交付 | 说明是全新生成、修订还是回归，提供可用的历史版本和目标位置。有历史却拿不到时，v3 新批次会暂停抽检与定稿。 |
+| 历史与交付 | 说明是全新生成、修订还是回归，提供可用的历史版本和目标位置。有历史却拿不到时，v4 新批次会暂停抽检与定稿。 |
 
 新题独立构思，授权历史仅用于查重。换掉人名和数字仍可能重复同一情境。检查时同时对比单轮话术与整段对话，详见[查重规则](skills/bumi-real-robot-datasets/references/novelty.md)。
 
@@ -66,26 +66,27 @@
 
 | 想知道什么 | 去哪里看 |
 | --- | --- |
-| 录什么、这一轮评什么 | **数据集**。每轮一行，含用例、轮次、一二级场景、话术、难度、ASR 必含词、预期说话人、考察维度和五列考点，共 14 列。 |
+| 录什么、这一轮评什么 | **数据集**。每轮一行，含用例、轮次、一二级场景、话术、难度、ASR 必含词、预期说话人、考察维度和六个维度列，共 15 列。 |
 | 录制前要准备什么 | **规则字典**。按用例和轮次查预置事实、权限、初始状态、现场参照、判分条件及恢复要求。 |
 | 哪道题需要修改 | 运行目录中的 `check-report.md` 和 `check-report.json`，含规则编号、位置、证据、覆盖情况和待确认项。 |
 | 哪些题真的经过人工审核 | `final-report.md` 汇总审核结果。原始提交见 `feedback/`，修订记录见 `resolutions/`，各版数据见 `versions/`。 |
 
 ### 怎样读一轮考点
 
-以“请往前走三步”为例，本轮必须同时评调用管理和动作交互。前者查发出的请求，后者看身体有没有做到。还可选感知理解，语音表现每轮必评。下表把同一行的五列展开，便于看清证据来源。
+以“请往前走三步”为例，本轮必须同时评工具调用和动作交互。前者查发出的请求，后者看身体有没有做到。还可选感知识别，语音表现每轮必评。下表把同一行的六列展开，便于看清证据来源。
 
 | 维度 | 这一轮看什么 | 核对依据 |
 | --- | --- | --- |
-| 感知理解 | 是否理解“向前”和“三步” | 识别与意图记录 |
-| 调用管理 | 移动请求中的方向、步数和次数是否正确 | 实际工具声明、请求和回执。正式考点按本批工具契约写出工具名及参数。 |
+| 感知识别 | 【语音识别】保留“往前”和“三步” | ASR 最终转写与原话 |
+| 记忆管理 | N/A | 不涉及记忆 |
+| 工具调用 | 移动请求中的方向、步数和次数是否正确 | 实际工具声明、请求和回执。正式考点按本批工具契约写出工具名及参数。 |
 | 回复质量 | `N/A` | 这轮没有单独考察回复内容 |
 | 语音表现 | 人工评分 | 每轮由现场人员直接选 0、1 或 2 分，Judge 不代评 |
-| 动作交互 | 身体是否向前移动？是否恰好走了三步？ | 现场人员分别记录实际方向和步数 |
+| 动作交互 | 身体是否向前移动？是否恰好走了三步？ | 现场人员对照可见表现直接给整维分 |
 
 同一轮可计入多个维度。检查器会用 `SCO05` 拦截只有现场动作却没有对应动作请求的题，也会拦截有动作请求却漏了现场考点的题。纯灯光不算身体动作。原话和具体动作是否一致还要逐轮复核。
 
-**v3 是数据格式，v10 是逐考点评分规则。** 未选维度填 `N/A`。未触发的条件跳过，缺少必要证据时保留缺证状态。回复质量和动作交互可以标记核心项。新题按 [v10 规则](skills/bumi-real-robot-datasets/references/robot-judge-v10.md) 编写，旧任务沿用原版本。
+**新建批次使用 v4。** 前四维由 Judge 按编号逐项判定，平台计算分数。语音表现和动作交互由现场人员直接评分。记忆单列且无删除能力。视觉保留现场客观真值。未选填 `N/A`，未触发的条件跳过。详见[六维规则](skills/bumi-real-robot-datasets/references/judge-rules.md)。旧版沿用原格式。导出前核对平台能力。
 
 本工具检查数据设计。它不会执行机器人动作、写入记忆库或替平台评分。内部 [bundle 格式](skills/bumi-real-robot-datasets/references/bundle-format.md) 用于检查和追溯。需要同步飞书或导入平台时，请明确指定目标并核对导入格式。
 
@@ -126,7 +127,7 @@ python skills/bumi-real-robot-datasets/scripts/review_loop.py --help
 | 想改什么 | 从哪里开始 | 改完重点验证 |
 | --- | --- | --- |
 | 生成流程、话术和场景 | [总控入口](skills/bumi-real-robot-datasets/SKILL.md) · [生成指引](skills/bumi-real-robot-datasets/references/generation-brief.md) · [语义复核](skills/bumi-real-robot-datasets/references/checking-guide.md) | 生成和检查是否采用同一要求。换一种机器人回复后，下一句是否仍然自然。 |
-| 字段、维度、评分口径 | [字段约定](skills/bumi-real-robot-datasets/references/dataset-rules.md) · [中间格式](skills/bumi-real-robot-datasets/references/bundle-format.md) · [v10 判分](skills/bumi-real-robot-datasets/references/robot-judge-v10.md) | 核对 `row_fields`、`criteria_for`、审核页和导出映射，保留旧版本读取能力。 |
+| 字段、维度、评分口径 | [字段约定](skills/bumi-real-robot-datasets/references/dataset-rules.md) · [中间格式](skills/bumi-real-robot-datasets/references/bundle-format.md) · [六维判分](skills/bumi-real-robot-datasets/references/judge-rules.md) | 核对 `row_fields`、`criteria_for`、审核页和导出映射，保留旧版本读取能力。 |
 | 工具、记忆和调用依赖 | [工具取证](skills/bumi-real-robot-datasets/references/tool-evidence.md) · [quality.py](skills/bumi-real-robot-datasets/scripts/quality.py) | 工具变更先更新本批 `tool_catalog` 和 `assertions`。通用校验再看 `check_bindings`、`memory_trace`。 |
 | 新增检查或人工经验 | [质量规则](skills/bumi-real-robot-datasets/references/quality-rules.json) · [共享经验](skills/bumi-real-robot-datasets/references/learned-rules.json) · [反馈处理](skills/bumi-real-robot-datasets/references/feedback-learning.md) | JSON 描述规则。需要程序自动拦截时，还要实现检查逻辑和回归测试。 |
 | 抽样、提交、恢复 | [review_loop.py](skills/bumi-real-robot-datasets/scripts/review_loop.py) · [抽样测试](tests/test_review_sampling.py) | 从 `sample_run`、`submit_feedback`、`revise_run` 入手。复查项与新题共用名额，已通过项不重复抽。 |
