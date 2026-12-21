@@ -13,7 +13,7 @@ def data():
         old = row.pop('评测考点')
         row['考察维度'] = ['感知理解', '语音表现']
         for name in ['感知理解', '调用管理', '回复质量', '语音表现', '动作交互']:
-            row[name + '考点'] = (['按通用语音标准填写现场观察。'] if name == '语音表现'
+            row[name + '考点'] = (['人工评分'] if name == '语音表现'
                                    else old.get(name, 'N/A'))
     return b
 
@@ -25,6 +25,34 @@ class ScoringV3Tests(unittest.TestCase):
         self.assertFalse(report['blocking'], report['issues'])
         self.assertEqual(report['dimension_coverage']['语音表现']['turns'], 2)
         self.assertNotIn('语音表现', report['dimension_balance']['dimensions'])
+
+
+    def test_manual_marker_is_the_only_speech_entry(self):
+        for value in (['按通用语音标准填写现场观察。'], ['人工评分','发音清晰'], ['1. 人工评分'], ['2'], ['待评'], ['N/A'], 'N/A', [], [2], '人工评分'):
+            with self.subTest(value=value):
+                b = data()
+                b['rows'][0]['语音表现考点'] = value
+                report = loop.check_bundle(b, semantic(b))
+                self.assertTrue(report['blocking'])
+                self.assertTrue(any(x['rule']=='SCO04' and x['row_id']=='1/1' for x in report['issues']))
+
+    def test_voice_score_or_second_column_cannot_be_preset(self):
+        for key, value in [('语音表现', '人工评分'), ('语音表现分数', 0), ('语音评分', 2), ('语音现场观察', '无问题')]:
+            with self.subTest(key=key):
+                b = data()
+                b['rows'][0][key] = value
+                report = loop.check_bundle(b, semantic(b))
+                self.assertTrue(any(x['rule']=='SCO04' and x['row_id']=='1/1' and x['blocking'] for x in report['issues']))
+
+    def test_manual_voice_review_has_no_numbered_voice_target(self):
+        b = data()
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)/'run'
+            loop.init_run(run,b)
+            loop.sample_run(run,semantic(b))
+            page = loop.review_html(run,'test-only')
+            self.assertIn('语音表现：人工评分',page)
+            self.assertNotIn('<li>人工评分</li>',page)
 
     def test_missing_speech_and_merged_criteria_are_rejected(self):
         b = data()

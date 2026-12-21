@@ -10,13 +10,13 @@ description: 按 Turn 生成或检查 Bumi 真机语音评测集。核对五维�
 ## 一、确定范围并生成
 
 1. 按[生成流程](references/generation-brief.md)区分 Turn 与 Session，确定场景、录制身份、实际可用能力、比例和交付位置。新批次默认全新构思，历史仅用于查重。修订、回归或 ASR 改写须有用户依据。
-2. 读取[字段约定](references/dataset-rules.md)、[评分规则](references/judge-rules.md)与[共享经验](references/learned-rules.json)。每 Turn 一行，五维各一列，语音必评。固定下一句不依赖机器人的实际回复或执行结果。涉及记忆或工具先核对[真实契约](references/tool-evidence.md)。
+2. 读取[字段约定](references/dataset-rules.md)、[评分规则](references/judge-rules.md)与[共享经验](references/learned-rules.json)。每 Turn 一行，保留五个维度列。语音表现每轮固定写“人工评分”，不编号、不设逐题考点。现场人员直接选 2、1、0 分，Judge 不参与该维度。固定下一句不依赖机器人的实际回复或执行结果。涉及记忆或工具先核对[真实契约](references/tool-evidence.md)。
 3. 按[中间格式](references/bundle-format.md)建立 v3 私有数据。保留中文 14 列和规则字典，检查证据、状态和抽检记录单独存放。旧 v1/v2 只按原格式解释，不静默迁移。
 
 ## 二、自动检查与逐轮复核
 
 1. 按[工作流](references/review-workflow.md)运行检查器，查看规则编号、原文、证据、工具缺口和难度明细。结合[检查提示词](references/checking-guide.md)、[质量规则](references/quality-rules.json)和共享经验逐轮复核。按[查重要求](references/novelty.md)对照本批及已授权历史，整例和单轮都要检查。
-2. 如实填写复核模板。程序校验记录和可确定的约束，情境、自然度、独立考点、参数语义及完整事实由代理核对原始资料。不能用自动勾选或复制摘要代替逐轮阅读。阻断项清零后才能抽样。仅检查时到此交付报告。
+2. 按 LR004、LR005 和检查指南逐轮模拟反例，核实每个评分点的独立价值和取证方式。把动作考点当作现场直接展示的填写提示，试写一条观察记录。确认核心错答、只答一部分、证据不足和接口失败得到合理判定，核对字典、所用 Judge 与本批规则差异。供平台同步的规则不能当成已部署。将判法和反例依据写入逐轮 criteria。再如实填写复核模板。程序校验记录和可确定的约束，情境、自然度、独立考点、参数语义及完整事实由代理核对原始资料。不能用自动勾选或复制摘要代替逐轮阅读。阻断项清零后才能抽样。仅检查时到此交付报告。
 3. 数据、规则或本批反馈变化后，重新检查全部 Turn。保留原版本和人工记录，按工作流恢复原运行目录。
 
 ## 三、抽检与交付

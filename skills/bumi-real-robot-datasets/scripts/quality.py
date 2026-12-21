@@ -4,7 +4,7 @@ import re
 import json
 import unicodedata
 
-LABEL = re.compile(r'^【(内容准确|需求满足|表达得当)】\s*')
+LABEL = re.compile(r'^【(内容准确|需求满足|表达得当)(?:·核心)?】\s*')
 FUNCTION = re.compile(r'(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_]*(?![A-Za-z0-9_])')
 CATEGORIES = ('内容', '隐私', '权限', '物理')
 BRANCHES = ('正常','缺失','歧义','失败','拒绝','纠正','删除','隔离','中断')
@@ -25,8 +25,61 @@ def normalize(value):
     return ''.join(x for x in value if x.isalnum())
 
 
+def design_score(outcomes, *, core=(), effective=True):
+    """Dry-run one selected dimension using adjudicated points, not raw speech.
+
+    Only reply quality may use zero-based core indices and the effective gate.
+    Callers mark confirmed inactive branches 跳过 and inadequate evidence 未知.
+    """
+    core = set(core)
+    if not core <= set(range(len(outcomes))) or not set(outcomes) <= {'通过','失败','跳过','未知'}:
+        raise ValueError('检查适用性、考点索引与判定状态')
+    active = set(outcomes) - {'跳过'}
+    if not active:
+        return 'N/A'
+    if not effective or any(outcomes[i] == '失败' for i in core):
+        return 0
+    if any(outcomes[i] == '未知' for i in core):
+        return '无法判定'
+    if {'通过','失败'} <= active:
+        return 1
+    if '未知' in active:
+        return '无法判定'
+    return 2 if '通过' in active else 0
+
+
+# Only explicit runtime fields are conclusive. Measurements and apparent
+# fragments need a reviewer: a real marker or a parameter test may be intended.
+_MACHINE_FIELD = re.compile(
+    r'(?<![a-zA-Z0-9_])(?:(?:checkpoint_id|request_id|reminder_id|distance_meters|speech_start|speech_end|'
+    r'expected_revision|command_published|operation_id|result_evidence)(?![a-zA-Z0-9_])|'
+    r'(?:speed|direction|anchor|action|steps)\s*(?:=|为|取值|[:：]))', re.I)
+_MEASUREMENT = re.compile(
+    r'速度|最慢|最快|最低档|最高档|[快慢高中低]速[档挡]|测速|时限|时长|计时|时间戳|逐帧|容差|误差|'
+    r'[零〇一二两三四五六七八九十百千万半\d.]+\s*(?:毫秒|秒|厘米|毫米|米|度|°|(?:cm|mm|ms|m|s)(?![a-zA-Z0-9_]))',re.I)
+_PARAMETER = re.compile(
+    r'^(?:[\u4e00-\u9fff]+的\s*)?(?:参数\s*)?[a-zA-Z][a-zA-Z0-9_]*\s*(?:=|为|取|使用|[:：])')
+
+
+def review_prompts(key, row):
+    """Return candidate points for design review, never onsite observations."""
+    prompts=[]
+    for dim,pattern,question in (
+        ('动作交互',_MEASUREMENT,'现场看什么能判定？缺少可见参照时，改写为能直接记录的动作。'),
+        ('调用管理',_PARAMETER,'仅此参数正确能单独得分吗？若不能，与所属调用合写。')):
+        pts=row.get(dim+'考点')
+        if not strings(pts):
+            continue
+        for i,point in enumerate(pts,1):
+            if pattern.search(unicodedata.normalize('NFKC',point.strip())):
+                prompts.append(dict(turn=key,dimension=dim,index=i,point=point,question=question))
+    return prompts
+
+
 def check_points(key, row, issue):
     for dim in row['考察维度']:
+        if dim == '语音表现':
+            continue  # Manual marker is checked by review_loop, never a per-turn criterion.
         pts=row.get(dim+'考点')
         if not strings(pts):
             continue  # shape errors reported in review_loop
@@ -36,7 +89,17 @@ def check_points(key, row, issue):
             if not body or body in seen:
                 issue('SCO01',key,dim+'考点重复或没有实际条件',point)
             if dim=='回复质量' and (not LABEL.match(point.strip()) or len(re.findall('【[^】]+】',point))!=1):
-                issue('SCO04',key,'回复质量每点以【内容准确】【需求满足】【表达得当】之一开头',point)
+                issue('SCO04',key,'回复质量选内容准确、需求满足或表达得当，核心项在标签内加·核心',point)
+            if dim != '回复质量' and '·核心】' in point:
+                issue('SCO04',key,'仅回复质量可标记核心点',point)
+            if dim == '动作交互' and _MACHINE_FIELD.search(unicodedata.normalize('NFKC',point)):
+                issue('SCO04',key,'现场只写能看到的身体表现，内部字段由调用管理核验',point)
+            if dim == '动作交互' and re.match(r'^(按通用动作标准|按通用动作评分|根据现场观察对以下|按现场观察与以下)',point.strip()):
+                issue('SCO04',key,'将通用判分说明移到字典，动作列只写可观察结果',point)
+            if dim == '回复质量':
+                requirement = LABEL.sub('',point.strip())
+                if re.fullmatch(r'(?:不|未|不得|不能|没有)(?:编造|捏造|虚构|嘲讽|辱骂|给用户贴|虚称|把[^，,。；;！？\n]+(?:当(?:成)?|说成)事实)[^，,。；;！？\n]*[。]?',requirement):
+                    issue('SCO04',key,'纯限制不独立得分，写清应有回应或拒绝行为',point)
             seen.add(body)
 
 
@@ -373,7 +436,9 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
         if name=='语义复核' and not reviews:
             pending=units-failed
         summary[name]=dict(total=len(units),passed=len(units-failed-pending),failed=len(failed),pending=len(pending))
+    prompts=[p for k,row in rows.items() for p in review_prompts(k,row)]
     return dict(summary=summary,diversity=dict(counters),difficulty=levels,memory=trace,
+                review_prompts=prompts,
                 tool_counts={n:{'calls':tools_used[n],'parameters':dict(params[n]),'turns':where[n]} for n in tools},
                 entries=dict(entries),missing_tools=sorted(requested-set(tools_used)),
                 runtime=[x['row_id'] for x in issues if not x['blocking'] and x['rule']=='MEM02'])
@@ -396,6 +461,10 @@ def markdown(report):
     lines+=['','语音入口未覆盖：'+('、'.join(audit['missing_tools']) or '无'),'','### 分布（仅统计，不设默认配额）','']
     for dim,v in audit['diversity'].items():
         lines.append(f'- {dim}　'+', '.join(f'{k} × {n}' for k,n in v.items()))
+    if audit.get('review_prompts'):
+        lines+=['','### 代理复核提示（非判错或现场填写项）','']
+        for p in audit['review_prompts']:
+            lines.append(f"- {p['turn']} {p['dimension']} #{p['index']}　{p['question']}")
     lines+=['','### 难度依据','']
     for key,v in audit['difficulty'].items():
         lines.append(f"- {key}　{v['expected']}　{v['total']}项　"+'、'.join(f'{k} × {n}' for k,n in v['parts'].items() if n))

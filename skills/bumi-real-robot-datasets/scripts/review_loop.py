@@ -475,7 +475,11 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
             if set(criteria)!=set(names):issue('SCO02',identity,'评测考点须明确包含五维，未选填N/A')
             if bundle['schema_version']==3:
                 if '语音表现' not in selected:issue('SCO04',identity,'语音表现每轮必评，不能为N/A')
-                if '评测考点' in row:issue('SCO02',identity,'v3须用五列考点，不保留合并考点列')
+                if any(isinstance(k,str) and k.startswith('语音') and k!='语音表现考点' for k in row):
+                    issue('SCO04',identity,'飞书语音表现应映射为唯一标记字段，不附带语音分数或观察')
+                if criteria.get('语音表现') != ['人工评分']:
+                    issue('SCO04',identity,'语音表现列固定为人工评分，不能预填分数、观察或逐题考点')
+                if '评测考点' in row:issue('SCO02',identity,'v3须用五个维度列，不保留合并考点列')
             for d in names:
                 points=criteria.get(d)
                 if d not in selected:
@@ -1143,6 +1147,9 @@ def review_html(run, token, nonce='preview'):
             criterion_html='<p>考察维度：'+esc('、'.join(row['考察维度']))+'</p><strong>评测考点</strong>'
             for d in dimensions(bundle):
                 points=criteria_for(bundle,row)[d]
+                if bundle['schema_version']==3 and d=='语音表现' and points==['人工评分']:
+                    criterion_html+='<p><strong>语音表现：人工评分</strong>（实测时由人直接选 2、1 或 0 分，备注选填）</p>'
+                    continue
                 criterion_html+=('<p>'+esc(d)+'：N/A</p>' if points=='N/A' else
                                  '<p><strong>'+esc(d)+'</strong></p><ol>'+''.join('<li>'+esc(p)+'</li>' for p in points)+'</ol>')
         else:
