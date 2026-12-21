@@ -103,6 +103,51 @@ def check_points(key, row, issue):
             seen.add(body)
 
 
+MOTION_TOOLS = frozenset({
+    'move_robot', 'stop_robot_motion', 'resume_robot_motion',
+})
+
+
+def physical_action(value):
+    # walking_mode changes a setting; it does not instruct the robot to walk.
+    return text(value) and value.strip() != 'walking_mode'
+
+
+def requests_motion(call):
+    """Classify the outer request, never infer execution from the transcript."""
+    name = call.get('name')
+    args = call.get('arguments')
+    args = args if isinstance(args, dict) else {}
+    if name == 'perform_robot_action':
+        return physical_action(args.get('action'))
+    if name == 'execute_robot_plan':
+        steps = args.get('steps')
+        return isinstance(steps, list) and any(
+            isinstance(step, dict) and (
+                physical_action(step.get('action'))
+                or (isinstance(step.get('move'), dict) and text(step['move'].get('direction')))
+            )
+            for step in steps
+        )
+    if name == 'render_output':
+        cues = args.get('cues')
+        return isinstance(cues, list) and any(
+            isinstance(cue, dict) and cue.get('kind') == 'gesture'
+            and physical_action(cue.get('action')) for cue in cues
+        )
+    return name in MOTION_TOOLS
+
+
+def check_action_coverage(key, row, assertion, issue):
+    selected = row['考察维度']
+    observed = '动作交互' in selected
+    calls = [c['name'] for c in assertion.get('tools', []) if requests_motion(c)]
+    if observed and ('调用管理' not in selected or not calls):
+        issue('SCO05', key, '动作交互缺少对应动作请求。补选调用管理，写明本轮动作工具、参数和断言。')
+    elif calls and not observed:
+        issue('SCO05', key, '本轮有动作请求，须选择动作交互并写出现场可观察的结果。', calls)
+
+
 def check_labels(key, row, a, tools, issue):
     """Match the ordered positive points; order/result/negative points are separate."""
     pts=row['调用管理考点']
@@ -364,6 +409,7 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
     for key,r in rows.items():
         a=amap.get(key,{})
         check_points(key,r,issue)
+        check_action_coverage(key,r,a,issue)
         check_labels(key,r,a,tools,issue)
         levels[key]=difficulty(a)
         if a.get('memory') and 'verify_identity' not in a and r['难易程度']!=levels[key]['expected']:
@@ -417,7 +463,8 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
     trace=memory_trace(rows,amap,facts,req,issue)
     groups=[
         ('话术与结构',set(rows),('STR01','CAT01','SCO01','SCO02','SCO04','DIF01')),
-        ('调用映射',{k for k in rows if '调用管理' in rows[k]['考察维度']},('TOL01','TOL02','TOL03','TOL04')),
+        ('调用映射',{k for k,r in rows.items() if {'调用管理','动作交互'}.intersection(r['考察维度'])
+                      or amap.get(k,{}).get('tools')},('TOL01','TOL02','TOL03','TOL04','SCO05')),
         ('记忆来源',{m['turn'] for m in trace},('MEM01','MEM02','MEM03')),
         ('安全判据',{k for k in rows if amap.get(k,{}).get('safety') or any(x['rule']=='SAF01' and x['row_id']==k for x in issues)},('SAF01',)),
         ('语义复核',set(rows),('SEM01','DIA01','LR','NOV02')),

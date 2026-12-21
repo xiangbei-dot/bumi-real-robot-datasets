@@ -2,10 +2,12 @@
 import unittest
 from test_review_loop import loop, semantic
 from test_scoring_v3 import data
+from test_quality import call
 
 
 def inspect_actions(*points):
     bundle = data()
+    call(bundle, 'perform_robot_action', {'action': 'wave'})
     row = bundle['rows'][0]
     row['考察维度'].append('动作交互')
     row['动作交互考点'] = list(points)
