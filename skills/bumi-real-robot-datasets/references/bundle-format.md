@@ -82,7 +82,9 @@ v3的`rows`字段：Session、Turn、一级场景、二级场景、对话文本�
 
 entry为voice／builtin／internal／app。普通模型调用只允许voice；builtin另写`condition`说明当轮真实声明。内部记忆用memory断言，不伪装tool。`forbidden_tools`须来自真实目录，专门禁调才填写。`tools`数组表达预期顺序；条件与动态结果依赖用`condition`及中文规则完整说明，语义复核核对两者一致。
 
-v3的`tools`、`memory`、`forbidden_tools`是调用管理维度评分断言：只允许用于选中该维度的Turn，选中该维度也须有相应断言。未考察工具调用但执行仍需某能力时，将能力条件写规则字典供语义复核，不追加工具评分。工具和记忆示例仅为片段，完整行还须配合该Turn维度与考点。
+v3的`tools`、`memory`、`forbidden_tools`是调用管理维度评分断言：只允许用于选中该维度的Turn，选中该维度也须有相应断言。要求执行身体动作时，同一 Turn 必选调用管理与动作交互，并填写对应的正向 tools 断言。其余仅作前置条件的能力写入规则字典。
+
+SCO05 核对 perform_robot_action、move_robot、execute_robot_plan、stop_robot_motion、resume_robot_motion 和 render_output 中的 gesture。纯 light 或仅切换 walking_mode 不算身体动作，内部派发不再计一次模型请求。新增动作入口须先核实契约并更新 scripts/quality.py 的 requests_motion 和回归测试。工具和记忆示例仅为片段，完整行还须配合该Turn维度与考点。
 
 支持JSON Schema的type、enum、properties、required、additionalProperties、数值范围、字符串与数组长度、items、oneOf、anyOf、allOf、not及常见说明字段。未支持关键字（如$ref）一律待确认；不要为了让检查器通过而删除真实契约约束，应使用经验证的适配或补充检查。
 
