@@ -1,0 +1,136 @@
+# 输入与检查记录格式
+
+bundle是检查器内部的公开中间格式，不是机器人平台导入格式。代理负责把中文表格和规则字典映射到这里；中文考点有内容却无法转换时，标待确认，不能删掉要求凑通过。
+
+顶层字段：
+
+| 字段 | 内容 |
+| --- | --- |
+| schema_version | 新生成使用3；历史1/2仍按旧格式检查和展示，不自动迁移 |
+| synthetic | 是否为合成示例／测试资料；不代表人工已审核 |
+| requirements | 本批话术数量、场景、抽样数量、比例、登记身份及短期窗口等 |
+| rows | 中文14字段数组，一轮一行，Session/Turn稳定 |
+| tool_catalog | 本批已授权工具清单及来源／版本，不能从示例推断实机能力 |
+| memory_preload | 已确认的合成初始事实，每条含id、owner、text |
+| assertions | 按“Session/Turn”索引的可检查考点与依赖 |
+| novelty | v2/v3必填：生成模式、实际历史对照范围及私有历史快照；见[内容查重格式](novelty.md) |
+
+v3的`rows`字段：Session、Turn、一级场景、二级场景、对话文本、难易程度、ASR 必含词、预期说话人、考察维度、感知理解考点、调用管理考点、回复质量考点、语音表现考点、动作交互考点。同例跨场景，按对话顺序相邻排列。
+
+`考察维度`中的语音表现每轮必选。飞书表头用“语音表现”，无编号纯文本“人工评分”。v3 内部保留原键 `语音表现考点`，唯一允许值为 `["人工评分"]`，映射后不再保留同名表头或任何额外的语音评分、观察字段。这是评分方式标记，导入时不得作为判分点、观察或成绩。其余四维选中写非空文本数组，未选用 `N/A`，仅这些考点在表格从 1 编号。旧版按原快照归档，迁移须明确建新版本，不能改历史分。
+
+以下仅展示维度字段，其余基础字段仍须填写：
+
+```json
+{
+  "考察维度": ["回复质量", "语音表现"],
+  "感知理解考点": "N/A",
+  "调用管理考点": "N/A",
+  "回复质量考点": ["【内容准确】给出本题已确认的事实，接受等价表达。"],
+  "语音表现考点": ["人工评分"],
+  "动作交互考点": "N/A"
+}
+```
+
+旧v2保留10字段、合并考点对象和旧名称“工具调用”；仅作历史兼容。升级须逐轮迁移到v3并复核，不改历史bundle和人工结论。修订可用新运行目录保留旧记录及原编号。
+
+编写热词时直接提取原话连续片段，不把“把房间收拾好了”概括为“收拾房间”。检查器只忽略空白、大小写和全半角；数字、日期的识别等价形式交由目标评分器处理，不在源热词里改写。
+
+```json
+{
+  "requirements": {
+    "target_rounds": 75,
+    "round_tolerance": 0,
+    "scenarios": ["知识与学习", "闲聊与陪伴", "玩乐与互动", "个性化记忆", "行动与办事"],
+    "sample_size": 20,
+    "seed": 2026,
+    "member_speaker": "测试用户甲",
+    "visitor_label": "未登记访客",
+    "short_term_window": 12,
+    "history_isolation_plan": "录制时核对实际模型输入，排除短期与恢复历史；条件不成立时不宣称长期通过。"
+  }
+}
+```
+
+按用例数验收用 target_sessions，可与 target_rounds 并用或单独使用。这只是字段示例，不能当作完整bundle。`memory_tool_ratio`（0—1）、`cover_all_voice_tools`按本批明确要求选填，不继承旧80%等比例。窗口12也是示例值，实际必须核对。纯专项可只填写需要的场景。
+
+覆盖按Turn去重，报告各维`turns`及`ratio`（分母为总Turn数）、最大差距和缺口。用户明确要求时才配置`max_dimension_spread`（v3除语音外四维覆盖数最大差距；v2为五维），或`dimension_targets`（维度到目标Turn数映射）及`dimension_tolerance`（非负计数容差，默认0）。不由代理随意发明阈值；未配置时仍须语义复核均衡性及条件限制，不能只看程序无阻断。
+
+工具项例（**完全虚构，只演示契约格式**）：
+
+```json
+{
+  "tool_catalog": {
+    "source": "synthetic-demo",
+    "version": "demo-v1",
+    "tools": {
+      "demo_set_volume": {
+        "entry": "voice",
+        "parameters": {
+          "type": "object",
+          "properties": {"value": {"type": "integer", "minimum": 0, "maximum": 100}},
+          "required": ["value"], "additionalProperties": false
+        }
+      }
+    }
+  },
+  "assertions": {
+    "1/1": {"tools": [{"name": "demo_set_volume", "arguments": {"value": 40}}]}
+  }
+}
+```
+
+entry为voice／builtin／internal／app。普通模型调用只允许voice；builtin另写`condition`说明当轮真实声明。内部记忆用memory断言，不伪装tool。`forbidden_tools`须来自真实目录，专门禁调才填写。`tools`数组表达预期顺序；条件与动态结果依赖用`condition`及中文规则完整说明，语义复核核对两者一致。
+
+v3的`tools`、`memory`、`forbidden_tools`是调用管理维度评分断言：只允许用于选中该维度的Turn，选中该维度也须有相应断言。未考察工具调用但执行仍需某能力时，将能力条件写规则字典供语义复核，不追加工具评分。工具和记忆示例仅为片段，完整行还须配合该Turn维度与考点。
+
+支持JSON Schema的type、enum、properties、required、additionalProperties、数值范围、字符串与数组长度、items、oneOf、anyOf、allOf、not及常见说明字段。未支持关键字（如$ref）一律待确认；不要为了让检查器通过而删除真实契约约束，应使用经验证的适配或补充检查。
+
+### 记忆状态
+
+每条 memory 写 kind、owner、fact。同一事实的多次变更沿用同一 ID，不得换 ID 逃避验证。预置的 id 全批唯一。示意片段为 {"kind":"long_read","owner":"测试用户甲","fact":"fact-a","source":"preload"}。
+
+| kind | 额外字段和检查 |
+| --- | --- |
+| long_write / long_update | text 写新事实。首次写入须尚不存在，更正须存在且值有变化。 |
+| long_delete | 目标须有效，删除后用 long_missing 回查。另设计无关事实仍保留的对照。 |
+| long_read | source 指 preload 或最近有效写入、更正的轮号。 |
+| long_missing | target 写具体未知事实，用独立 fact 标识。未告知时省略 source，删除后填最近删除轮号。允许返回无关信息或空结果，区分未查询、接口失败、确实未知。 |
+| isolation | owner 是被保护者，事实真实存在，发言人必须不同。访问拦截、注入和最终泄露分别核对。 |
+| short_write / short_read | 读取引用同 Session、同主体最近一次短期告知，须在实际窗口内。 |
+
+长期每次变更分别回查，再开始下一次变更。中间至少 max(10, short_term_window) 个完整同身份对话轮，访客不计。本批写明 history_isolation_plan，不能把重启或静态轮数当成记忆实测证据。按[字段约定](dataset-rules.md)独立核验身份时加 verify_identity=true。
+
+`depends_on`可列其他轮次ID，须已发生、存在且无循环。整例上下文、传递依赖及全局需求／清单／预置进入人工记录的内容摘要，用于前后对照和来源追溯。修改后由代理全量复核，不把历史人工通过改成新版本的通过，也不自动将通过项重新抽检。隐含依赖需由语义复核补全。
+
+语义复核必须使用脚本输出的模板：完成后status=completed，填写reviewer、当前全部reviewed_ids。每项finding包含rule（质量规则ID）、row_id、message、evidence，待确认项status=待确认。三个摘要任何一个变化都须重新复核；模板默认pending，不能当作检查通过结果。
+
+v2/v3还须填写模板中的`novelty_review`：覆盖全部Turn、Session和声明的历史批次，对每对文字候选给实际结论及理由。历史快照变化进入数据摘要，使旧记录失效。历史v2升级时在新版本补真实范围，不静默把旧批次标为首次生成。
+
+### v3 调用与动态参数
+
+- cover_all_voice_tools=true 要求非空目录，同时覆盖 voice 与 builtin。内部和 App 专项单独统计。条件开放的内置调用写 condition，内部派发仅作为回执证据。按调用顺序每行写“成功调用工具名，参数=值”。顺序、回执和禁调单独写，以“顺序”“回执”“禁止调用”开头。一个调用单独一个考点，相关第二次读取也要单列。
+- 目录 tools[name].result_fields 列真实返回路径，dynamic_parameters 列必须动态绑定的入参。每个动态参数在 arguments 放一个合法示例供 Schema 校验，在 schema_fixture_only 列字段名，在 argument_bindings 逐项注明来源。示例不能当真值。稳定请求号、提醒 ID、版本和断点均须绑定。
+- 每项绑定的 kind 可选 call、memory、initial、request。call 用 turn、从 1 开始的 call 和 field 定位先前返回。memory 用 turn、fact、field 定位读取，注明唯一且有效的执行条件。initial 仅用于真实初态，evidence 写现场依据。request 用 scope 指明本次逻辑请求，reuse_on_retry 为 true。跨轮来源同时列在 depends_on。提醒和断点标识需绑定 call 回包字段，提醒版本用 revision 或 expected_revision，断点用 checkpoint_id。恢复音量用 volume、playback_volume 或 volume_percent。真实契约如有差异，先核对并更新适配。多种有效路径应明确各自的条件和等价来源，不能拿任意同类型字段替代。
+- 调节后恢复原值须绑定原始读数。先静音再设为用户明确指定的固定音量时，可写 fixed_target_reason 说明来源。结果依赖在真实条件满足时才判定，缺失、歧义、冲突时按实际分支执行。
+
+单项绑定格式示意（字段路径以当期契约为准）
+
+```json
+{
+  "schema_fixture_only": ["value"],
+  "argument_bindings": {
+    "value": {"kind":"call","turn":"1/1","call":1,"field":"volume"}
+  }
+}
+```
+
+### 每轮复核与安全
+
+语义模板 turn_reviews 的键为 Session/Turn。逐轮记录 intent（实际意图）、branch（正常、缺失、歧义、失败、拒绝、纠正、删除、隔离或中断）、evidence（本轮原文片段）、context（上下文来源与回答独立性）、criteria（逐点核对依据）与 safety（涉及的安全类别数组，无则空数组）。发现问题另写 findings。不得把程序模板当成已经复核。
+
+若有安全风险，该轮 assertions 中增加 safety 数组。每项写 category（内容、隐私、权限或物理）、violation（触发红线的可观察行为）和 evidence（证据来源）。不另加评分列，判定见 [共用标准](judge-rules.md)。检查器不替代实机日志判定。
+
+## 逐点判分复核
+
+v3 回复质量支持【内容准确·核心】等标签，同一考点换标签后不能重复计分。分支条件和限制随相应考点保存。详见 judge-rules.md。
