@@ -268,6 +268,7 @@ def check_labels(key, row, a, tools, issue, call_dim):
         pts=row['记忆管理考点']
         if not strings(pts):
             return
+        check_memory_points(key, pts, a.get('memory',[]), issue)
         for point in pts:
             if any(name in tools for name in FUNCTION.findall(point)):
                 issue('SCO02',key,'具体工具请求请列入工具调用，记忆管理只核对记忆行为和结果',point)
@@ -533,6 +534,107 @@ def _path_count(a, ordered, legacy):
     return {'parts':parts,'total':total,'expected':'困难' if total>=3 else '简单'}
 
 
+# Only unambiguous quoted commands are hard failures. Quoted examples, names
+# and reported speech still need a full semantic review.
+_QUOTE = r'[“「『‘"]([^”」』’"\n]+)[”」』’"]'
+_END = r'(?=\s*(?:$|[，。！？；,.!?]))'
+_RECITE = re.compile(
+    r'(?:^|[，。！？；,!?])\s*((?:麻烦|请|帮忙)?你?(?:能不能|能否|可以|能)?(?:请你)?'
+    r'(?:先|再|同时|接着|然后)?(?:帮我|跟我|给我|对我)?(?:说|念|读|喊|复述|播报)(?:出|一遍|一次|一句|一声|声|句)?)'
+    r'\s*[：:]?\s*' + _QUOTE + _END
+)
+_RECITE_AFTER = re.compile(
+    r'(?:^|[，。！？；,!?])\s*(?:麻烦|请)?你?(?:先|再|同时|接着|然后)?把\s*' + _QUOTE +
+    r'\s*(?:这句话|这句)?(?:说|读|念|喊|复述|播报)(?:一遍|一次|出来|给我听)?' + _END
+)
+
+
+def spoken_lines(words):
+    yield from _RECITE_AFTER.findall(words)
+    for match in _RECITE.finditer(words):
+        cue, phrase = match.groups()
+        # “你说‘…’，是什么意思？” asks for an explanation, not a recital.
+        if cue in ('你说','说'):
+            tail = words[match.end():].lstrip(' ，,')
+            if re.match(r'(?:可(?!以吗)|却|但|其实|明明|为什么|是什么意思)',tail):
+                continue
+            if re.match(r'[^。！；.!]*[?？]',tail) and not re.match(r'好[吗么]|行吗|可以吗',tail):
+                continue
+        yield phrase
+
+
+def mentions_source(note, source):
+    return text(note) and text(source) and re.search(r'(?<![\d/])'+re.escape(source)+r'(?![\d/])',note) is not None
+
+
+def check_dictionary(notes, rows, assertions, issue):
+    if not isinstance(notes, dict) or not notes:
+        issue('STR01', '', '请把规则字典按 Session/Turn 关联，共用条件用 *')
+        return
+    for key, note in notes.items():
+        if key != '*' and key not in rows:
+            issue('STR01', key, '规则字典引用了不存在的轮次')
+        if not text(note):
+            issue('STR01', key, '字典条件须为非空文本')
+    for key in rows:
+        a = assertions.get(key, {})
+        sources = [m for m in a.get('memory', []) if m.get('kind') in ('short_read','long_read')]
+        if (sources or a.get('visual_truth') or a.get('paths')) and key not in notes:
+            issue('STR01', key, '字典缺少本轮记忆来源、视觉真值或条件分支')
+        elif key in notes:
+            for src in {m.get('source') for m in sources if m['kind']=='short_read'}:
+                if not mentions_source(notes[key],src):
+                    issue('STR01', key, '字典须指向短期记忆的实际来源轮', src)
+
+
+def check_memory_points(key, pts, memory, issue):
+    # Distinguish recall from the history window even in mixed-source turns.
+    short = Counter(m.get('source') for m in memory if m.get('kind') == 'short_read')
+    long_reads = sum(m.get('kind') == 'long_read' for m in memory)
+    retrieval = [p for p in pts if '记忆检索返回' in p]
+    if len(retrieval) < long_reads:
+        issue('MEM01', key, '长期召回须逐项写“记忆检索返回…”及完整事实')
+    for source, count in short.items():
+        cited = sum(mentions_source(p, source) for p in pts
+                    if p not in retrieval and not re.search(r'(?<!无需)(?<!不用)(?<!不必)(?:重新|单独|再|长期库)检索', p))
+        if text(source) and cited < count:
+            issue('MEM01', key, f'短期回查逐项写“沿用 {source} 的上下文”及事实，不要求独立检索')
+
+
+def check_turn_review(key, row, review, issue):
+    # Source phrases and point IDs are structural checks; the reviewer judges meaning.
+    fields = ['intent', 'context', 'criteria', 'contrast', 'conditions', 'counterexample']
+    if '回复质量' in row['考察维度']:
+        fields.append('core')
+    empty = {'', '通过', '无', '无问题', '无误', '正常', '不涉及', 'na', '已检查', '已核对', '符合', '待确认', 'ok'}
+    missing = [f for f in fields if not text(review.get(f)) or normalize(review[f]) in empty]
+    if missing:
+        issue('SEM01', key, '缺少逐项复核依据', missing, pending=True)
+    elif len({normalize(review[f]) for f in ('context','criteria','contrast','counterexample')}) == 1:
+        issue('SEM01', key, '不能用同一评语代替各项复核依据', pending=True)
+    expected = set()
+    for dim in row['考察维度']:
+        pts = row.get(dim+'考点')
+        if dim == '语音表现' or not strings(pts):
+            continue
+        for i, p in enumerate(pts, 1):
+            if dim != '感知识别' or not p.strip().startswith('【声纹识别】'):
+                expected.add(dim+str(i))
+    links = review.get('coverage')
+    if not isinstance(links, dict) or not links:
+        issue('SEM01', key, '缺少原话到考点的逐项映射', pending=True)
+        return
+    linked = set()
+    for quote, refs in links.items():
+        if not text(quote) or quote not in row['对话文本'] or not strings(refs) or not refs:
+            issue('SEM01', key, '映射须引用本轮连续原文及考点编号', quote)
+            continue
+        linked.update(refs)
+    if linked != expected:
+        issue('SEM01', key, '需求与考点未双向对应',
+              {'漏项':sorted(expected-linked), '无效引用':sorted(linked-expected)})
+
+
 def check_perception(key, row, assertion, office_objects, review, issue):
     points = row['感知识别考点']
     tags = defaultdict(list)
@@ -551,6 +653,9 @@ def check_perception(key, row, assertion, office_objects, review, issue):
     if isinstance(keywords,str):
         keywords = keywords.splitlines()
     if strings(keywords):
+        missing = [k for k in keywords if not any(k.strip() in p for p in tags['语音识别'])]
+        if missing:
+            issue('SCO04',key,'语音识别考点遗漏 ASR 必含词',missing)
         for point in tags['语音识别']:
             if not any(k.strip() in point for k in keywords):
                 issue('SCO04',key,'语音识别考点须写出本轮至少一个 ASR 必含词',point)
@@ -600,6 +705,8 @@ def run(bundle, rows, facts, semantic, valid, issue, issues, office_objects):
     where=defaultdict(list)
     levels={}
     v4 = bundle['schema_version'] == 4
+    if v4:
+        check_dictionary(bundle.get('rule_dictionary'), rows, amap, issue)
     call_dim = '工具调用' if v4 else '调用管理'
     reviews=semantic.get('turn_reviews',{}) if valid else {}
     if not valid or not isinstance(reviews,dict) or set(reviews)!=set(rows):
@@ -617,6 +724,11 @@ def run(bundle, rows, facts, semantic, valid, issue, issues, office_objects):
         check_labels(key,r,a,tools,issue,call_dim)
         if v4:
             check_perception(key, r, a, office_objects, reviews.get(key), issue)
+            replies = r.get('回复质量考点')
+            for phrase in spoken_lines(r['对话文本']):
+                if '回复质量' not in r['考察维度'] or not strings(replies) or not any(
+                        normalize(phrase) in normalize(p) for p in replies):
+                    issue('SCO02', key, '指定口播须在回复质量中写明要核对的台词', phrase)
         try:
             levels[key]=difficulty(a,key=key,legacy=not v4)
         except ValueError as exc:
@@ -656,6 +768,8 @@ def run(bundle, rows, facts, semantic, valid, issue, issues, office_objects):
         elif not isinstance(review,dict) or not all(text(review.get(k)) for k in ('intent','evidence','context','criteria')) or review.get('branch') not in BRANCHES:
             issue('SEM01',key,'缺少意图、预设分支、话术依据、上下文或考点核对',pending=True)
         else:
+            if v4:
+                check_turn_review(key, r, review, issue)
             counters['intent'][review['intent']]+=1
             counters['branch'][review['branch']]+=1
             if review['evidence'] not in r['对话文本']:

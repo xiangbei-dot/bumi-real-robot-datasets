@@ -46,6 +46,13 @@ def semantic(b, rules=None):
         result['turn_reviews']={loop.row_id(r):dict(intent='合成',branch='正常',context='合成条件',
             evidence=r['对话文本'],criteria='合成核验',safety=[x['category'] for x in b['assertions'].get(loop.row_id(r),{}).get('safety',[])])
             for r in b['rows']}
+    if b.get('schema_version') == 4:
+        for row in b['rows']:
+            entry = result['turn_reviews'][loop.row_id(row)]
+            ids = [d+str(i) for d in row['考察维度'] if d!='语音表现' and isinstance(row.get(d+'考点'),list)
+                   for i,p in enumerate(row[d+'考点'],1) if not str(p).startswith('【声纹识别】')]
+            entry.update(coverage={row['对话文本']:ids},contrast='合成转写反例',conditions='合成触发条件',
+                         counterexample='合成遗漏场景',core='合成必要性核对')
     if 'novelty_review' in result:
         n=result['novelty_review']
         n.update(reviewed_ids=loop.row_ids(b),

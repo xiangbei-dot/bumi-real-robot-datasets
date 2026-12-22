@@ -12,6 +12,7 @@ DIMS = ('感知识别', '记忆管理', '工具调用', '回复质量', '语音�
 def data():
     b = old_data()
     b['schema_version'] = 4
+    b['rule_dictionary'] = {'*':'独立合成场景。','1/1':'首轮合成条件。'}
     for row in b['rows']:
         row.pop('感知理解考点')
         row.pop('调用管理考点')
