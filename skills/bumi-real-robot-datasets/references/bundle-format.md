@@ -39,7 +39,7 @@ v4 的 rows 严格按以下 15 个键填写。飞书将语音表现考点映射�
   "requirements": {
     "target_rounds": 75,
     "round_tolerance": 0,
-    "scenarios": ["知识与学习", "闲聊与陪伴", "玩乐与互动", "个性化记忆", "行动与办事"],
+    "scenarios": ["知识与学习", "闲聊与陪伴", "玩乐与互动", "行动与办事"],
     "sample_size": 20,
     "seed": 2026,
     "member_speaker": "测试用户甲",
@@ -50,7 +50,7 @@ v4 的 rows 严格按以下 15 个键填写。飞书将语音表现考点映射�
 }
 ```
 
-按用例数验收用 target_sessions，可与 target_rounds 并用或单独使用。这只是字段示例，不能当作完整bundle。`memory_tool_ratio`（0—1）、`cover_all_voice_tools`按本批明确要求选填，不继承旧80%等比例。窗口12也是示例值，实际必须核对。纯专项可只填写需要的场景。
+按用例数验收用 target_sessions，可与 target_rounds 并用或单独使用。这只是字段示例，不能当作完整bundle。`memory_tool_ratio`（0—1）、`cover_all_voice_tools`按本批明确要求选填，不继承旧80%等比例。窗口12也是示例值，实际必须核对。v4 的 `requirements.scenarios` 只能从上面四项中选取，专项可取子集。旧字段 `memory_scenario` 在 v4 不生效。每轮按用户目标归类，四类均可填写记忆断言。
 
 覆盖按Turn去重，报告各维`turns`及`ratio`（分母为总Turn数）、最大差距和缺口。用户明确要求时才配置`max_dimension_spread`（v4 除语音外五维，v3 除语音外四维，v2 全部五维），或`dimension_targets`（维度到目标Turn数映射）及`dimension_tolerance`（非负计数容差，默认0）。不由代理随意发明阈值；未配置时仍须语义复核均衡性及条件限制，不能只看程序无阻断。
 

@@ -28,8 +28,6 @@ def select(b, dim, *pts):
 
 
 def memory(b):
-    b['rows'][0]['一级场景'] = '个性化记忆'
-    b['requirements']['scenarios'][0] = '个性化记忆'
     b['memory_preload'] = [dict(owner='测试用户甲', id='x', text='测试用户甲喜欢蓝色')]
     b['assertions']['1/1'] = dict(memory=[dict(kind='long_read', owner='测试用户甲',
                                                   fact='x', source='preload')])
@@ -57,6 +55,33 @@ class SixDimensions(unittest.TestCase):
     def block(self, b, code):
         report = check(b)
         self.assertIn(code, [i['rule'] for i in report['issues'] if i['blocking']], report['issues'])
+
+    def test_memory_in_each_scenario_including_specialist_batches(self):
+        for scene in ('知识与学习', '闲聊与陪伴', '玩乐与互动', '行动与办事'):
+            with self.subTest(scene=scene):
+                b = data()
+                memory(b)
+                for row in b['rows']:
+                    row['一级场景'] = scene
+                b['requirements']['scenarios'] = [scene]
+                self.ok(b)
+
+    def test_cross_scene_session_with_memory_and_tools(self):
+        b = data()
+        memory(b)
+        tool(b)
+        b['rows'][0]['一级场景'] = '行动与办事'
+        b['rows'][1].update(Session='1', Turn=2, 一级场景='闲聊与陪伴')
+        b['requirements']['scenarios'] = ['闲聊与陪伴', '行动与办事']
+        self.ok(b)
+
+    def test_v4_rejects_retired_and_unknown_scenes_even_if_declared(self):
+        for scene in ('个性化记忆', '自定义第五类'):
+            with self.subTest(scene=scene):
+                b = data()
+                b['rows'][0]['一级场景'] = scene
+                b['requirements']['scenarios'][0] = scene
+                self.block(b, 'CAT01')
 
     def test_shape_and_review(self):
         b = data()
