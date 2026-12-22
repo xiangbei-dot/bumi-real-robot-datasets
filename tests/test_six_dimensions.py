@@ -15,7 +15,7 @@ def data():
     for row in b['rows']:
         row.pop('感知理解考点')
         row.pop('调用管理考点')
-        row.update(考察维度=['感知识别', '语音表现'], 感知识别考点=['【语音识别】保留“合成测试”。'],
+        row.update(考察维度=['感知识别', '语音表现'], 感知识别考点=['【声纹识别】认出测试用户甲。','【语音识别】保留“合成测试”。'],
                    记忆管理考点='N/A', 工具调用考点='N/A')
     return b
 
@@ -43,7 +43,11 @@ def tool(b, name='get_robot_status', **args):
 
 
 def check(b):
-    return loop.check_bundle(b, semantic(b))
+    review=semantic(b)
+    for key,a in b['assertions'].items():
+        if 'visual_truth' in a:
+            review['turn_reviews'][key]['visual_objects']=a['visual_truth'].get('objects')
+    return loop.check_bundle(b,review)
 
 
 class SixDimensions(unittest.TestCase):
@@ -90,14 +94,14 @@ class SixDimensions(unittest.TestCase):
         self.assertEqual(set(loop.row_fields(b)), set(b['rows'][0]))
         r = self.ok(b)
         self.assertEqual(list(r['dimension_coverage']), list(DIMS))
-        self.assertEqual(len(r['dimension_balance']['dimensions']), 5)
+        self.assertEqual(r['dimension_balance']['dimensions'], ['记忆管理','工具调用','回复质量','动作交互'])
         self.assertIn('1/1', loop.semantic_template(b)['turn_reviews'])
         b['rows'][0]['调用管理考点'] = 'N/A'
         self.block(b, 'SCO02')
 
     def test_perception_and_answer_tags(self):
         b = data()
-        select(b, '感知识别', '【声纹识别】说话人为测试用户甲。', '【语音识别】保留否定。')
+        select(b, '感知识别', '【声纹识别】说话人为测试用户甲。', '【语音识别】保留“合成测试”。')
         select(b, '回复质量', '【事实准确性·核心】结果为五。', '【意图满意度】给出计算过程。',
                '【表达适配度】用孩子听得懂的词解释。')
         self.ok(b)
@@ -110,9 +114,9 @@ class SixDimensions(unittest.TestCase):
 
     def test_visual_truth_is_not_an_action_note(self):
         b = data()
-        select(b, '感知识别', '【视觉识别】认出红球。')
+        b['rows'][0]['感知识别考点'].append('【视觉识别】认出水杯。')
         self.block(b, 'SCO06')
-        b['assertions']['1/1'] = dict(visual_truth=dict(truth='桌上一个红球', image_source='本轮留存图'))
+        b['assertions']['1/1'] = dict(visual_truth=dict(truth='桌子上一个水杯', objects=['桌子','水杯'], image_source='本轮留存图'))
         self.ok(b)
 
     def test_split_memory_and_tools(self):
@@ -210,8 +214,8 @@ class SixDimensions(unittest.TestCase):
 
     def test_visual_source_excludes_action_review(self):
         b = data()
-        select(b, '感知识别', '【视觉识别】识别手中的物体。')
-        b['assertions']['1/1'] = dict(visual_truth=dict(truth='物体为球', image_source='本轮留图',
+        b['rows'][0]['感知识别考点'].append('【视觉识别】认出鼠标。')
+        b['assertions']['1/1'] = dict(visual_truth=dict(truth='物体为鼠标', objects=['鼠标'], image_source='本轮留图',
                                                       action_observation='已挥手'))
         self.block(b, 'SCO06')
 
@@ -224,11 +228,11 @@ class SixDimensions(unittest.TestCase):
 
     def test_distinguish_scene_from_robot_observation(self):
         b = data()
-        select(b, '感知识别', '【视觉识别】识别桌上的红球。')
-        truth = dict(truth='现场观察桌上有红球', image_source='本轮留图')
+        b['rows'][0]['感知识别考点'].append('【视觉识别】识别桌上的耳机。')
+        truth = dict(truth='现场观察桌子上有耳机', objects=['桌子','耳机'], image_source='本轮留图')
         b['assertions']['1/1'] = dict(visual_truth=truth)
         self.ok(b)
-        truth['truth'] = '来自现场观察，机器人挥手一次'
+        truth['truth'] = '现场观察桌子上有耳机，机器人挥手一次'
         self.block(b, 'SCO06')
         b = data()
         select(b,'回复质量','【事实准确性】根据现场观察确认机器人走了三步。')
@@ -243,3 +247,104 @@ class SixDimensions(unittest.TestCase):
         self.assertEqual(plan['manual']['动作交互'], actions)
         self.assertEqual(plan['manual']['语音表现'], ['人工评分'])
         self.assertNotIn('动作交互', plan['judge'])
+
+    def test_perception_mandatory_on_every_turn(self):
+        for missing in ('全部','声纹识别','语音识别'):
+            with self.subTest(missing=missing):
+                b=data()
+                r=b['rows'][1]
+                r.update(Session='1', Turn=2)
+                if missing=='全部':
+                    r['考察维度'].remove('感知识别')
+                    r['感知识别考点']='N/A'
+                else:
+                    r['感知识别考点']=[p for p in r['感知识别考点'] if missing not in p]
+                self.block(b,'SCO04')
+
+    def test_speaker_must_match_turn_including_guest(self):
+        b=data()
+        r=b['rows'][1]
+        r['预期说话人']='未登记访客'
+        self.block(b,'SCO04')
+        r['感知识别考点'][0]='【声纹识别】判为未登记访客。'
+        self.ok(b)
+
+    def test_voice_only_does_not_restrict_conversation_or_change_difficulty(self):
+        b=data()
+        b['rows'][0]['对话文本']+='聊聊薄荷。'
+        b['requirements']['max_dimension_spread']=0
+        report=self.ok(b)
+        self.assertEqual(report['dimension_coverage']['感知识别']['turns'],2)
+        self.assertEqual(report['audit']['difficulty']['1/1']['total'],0)
+
+    def test_office_objects(self):
+        for obj in '笔 笔记本电脑 卫生纸 水杯 湿巾 本子 桌子 椅子 耳机 鼠标'.split():
+            with self.subTest(obj=obj):
+                b=data()
+                b['rows'][0]['感知识别考点'].append('【视觉识别】认出'+obj+'。')
+                b['assertions']['1/1']=dict(visual_truth=dict(truth='画面中有'+obj,objects=[obj],image_source='本轮原图'))
+                self.ok(b)
+
+    def test_unlisted_target_or_distractor_blocks_visual_turn(self):
+        for objects in (['薄荷'],['水杯','花盆'],[],['笔记本'],['鼠标',{}],None):
+            with self.subTest(objects=objects):
+                b=data()
+                b['rows'][0]['感知识别考点'].append('【视觉识别】区分水杯和花盆。')
+                b['assertions']['1/1']=dict(visual_truth=dict(truth='水杯紧挨花盆',objects=objects,image_source='原图'))
+                self.block(b,'SCO06')
+
+    def test_camera_and_truth_cannot_skip_visual_point(self):
+        for name in ('capture_robot_camera','locate_target','identify_visible_people'):
+            b=data()
+            tool(b,name)
+            self.block(b,'SCO06')
+        b=data()
+        b['assertions']['1/1']=dict(visual_truth=dict(truth='鼠标',objects=['鼠标'],image_source='本轮留图'))
+        self.block(b,'SCO06')
+
+    def test_no_people_tool_in_office_visual_scope(self):
+        b=data()
+        tool(b,'get_robot_status')
+        b['tool_catalog']['tools']['identify_visible_people']=dict(entry='voice',parameters={'type':'object'})
+        b['requirements']['cover_all_voice_tools']=True
+        self.ok(b)
+        b['requirements']['cover_all_voice_tools']=False
+        tool(b,'identify_visible_people')
+        b['rows'][0]['感知识别考点'].append('【视觉识别】看鼠标。')
+        b['assertions']['1/1']['visual_truth']=dict(truth='鼠标',objects=['鼠标'],image_source='本轮原图')
+        self.block(b,'SCO06')
+
+    def test_visual_inventory_matches_truth(self):
+        b=data()
+        b['rows'][0]['感知识别考点'].append('【视觉识别】认出笔记本电脑。')
+        b['assertions']['1/1']=dict(visual_truth=dict(truth='只有笔记本电脑',objects=['笔'],image_source='本轮原图'))
+        self.block(b,'SCO06')
+
+    def test_missing_tool_name_does_not_crash_perception(self):
+        b=data()
+        tool(b)
+        del b['assertions']['1/1']['tools'][0]['name']
+        self.block(b,'TOL01')
+
+    def test_each_asr_point_names_a_key_phrase(self):
+        b=data()
+        b['rows'][0]['感知识别考点'].append('【语音识别】转写准确。')
+        self.block(b,'SCO04')
+
+    def test_unlisted_object_discovered_in_semantic_review(self):
+        b=data()
+        b['rows'][0]['对话文本']+='看看水杯旁的薄荷。'
+        b['rows'][0]['感知识别考点'].append('【视觉识别】看到水杯旁的薄荷。')
+        b['assertions']['1/1']=dict(visual_truth=dict(truth='水杯旁有一盆薄荷',objects=['水杯'],image_source='原图'))
+        review=semantic(b)
+        for actual in ([], ['水杯','薄荷']):
+            with self.subTest(actual=actual):
+                review['turn_reviews']['1/1']['visual_objects']=actual
+                result=loop.check_bundle(b,review)
+                self.assertTrue(any(x['rule']=='SCO06' and x['blocking'] for x in result['issues']))
+
+    def test_point_cannot_require_an_object_absent_from_truth(self):
+        b=data()
+        b['rows'][0]['感知识别考点'].append('【视觉识别】认出鼠标。')
+        b['assertions']['1/1']=dict(visual_truth=dict(truth='桌子上只有笔',objects=['桌子','笔'],image_source='原图'))
+        self.block(b,'SCO06')

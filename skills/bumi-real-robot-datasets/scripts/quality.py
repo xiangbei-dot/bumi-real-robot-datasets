@@ -533,7 +533,61 @@ def _path_count(a, ordered, legacy):
     return {'parts':parts,'total':total,'expected':'困难' if total>=3 else '简单'}
 
 
-def run(bundle, rows, facts, semantic, valid, issue, issues):
+def check_perception(key, row, assertion, office_objects, review, issue):
+    points = row['感知识别考点']
+    tags = defaultdict(list)
+    if strings(points):
+        for point in points:
+            match = V4_LABELS['感知识别'].match(point.strip())
+            if match:
+                tags[match[1]].append(point.strip()[match.end():])
+    speaker = row['预期说话人']
+    if '感知识别' not in row['考察维度'] or not tags['声纹识别'] or not tags['语音识别']:
+        issue('SCO04',key,'每轮须选择感知识别并分条写声纹识别、语音识别')
+    elif text(speaker) and any(speaker.strip() not in p for p in tags['声纹识别']):
+        issue('SCO04',key,'声纹考点须写明本轮预期说话人',speaker)
+
+    keywords = row['ASR 必含词']
+    if isinstance(keywords,str):
+        keywords = keywords.splitlines()
+    if strings(keywords):
+        for point in tags['语音识别']:
+            if not any(k.strip() in point for k in keywords):
+                issue('SCO04',key,'语音识别考点须写出本轮至少一个 ASR 必含词',point)
+
+    calls = {c.get('name') for c in assertion.get('tools',[])}
+    if 'identify_visible_people' in calls:
+        issue('SCO06',key,'办公室视觉题仅识别清单内物品')
+        return
+    if not tags['视觉识别']:
+        if 'visual_truth' in assertion or calls & {'capture_robot_camera','locate_target'}:
+            issue('SCO06',key,'视觉题缺少视觉识别考点')
+        return
+    source = assertion.get('visual_truth')
+    if (not isinstance(source,dict) or set(source)!={'truth','image_source','objects'}
+            or any(not text(v) or v.strip() in ('N/A','待确认','无法判定') or _MANUAL_EVIDENCE.search(v)
+                   for v in (source['truth'],source['image_source']))):
+        issue('SCO06',key,'视觉题须列物品、独立画面真值和当轮留图来源',pending=True)
+        return
+    objects = source['objects']
+    if not strings(objects) or not objects or set(objects)-set(office_objects):
+        issue('SCO06',key,'目标、参照物和干扰物须取自办公室清单',objects)
+        return
+    # Longest names first: a laptop does not imply a separate pen.
+    names = '|'.join(map(re.escape, sorted(office_objects,key=len,reverse=True)))
+    listed = set(objects)
+    if set(re.findall(names,source['truth'])) != listed:
+        issue('SCO06',key,'画面真值中的物品与所列物品不一致',source)
+    for point in tags['视觉识别']:
+        if set(re.findall(names,point))-listed:
+            issue('SCO06',key,'视觉考点涉及未列物品',point)
+    if isinstance(review,dict):
+        actual = review.get('visual_objects')
+        if not strings(actual) or set(actual)!=listed:
+            issue('SCO06',key,'独立复核话术、考点、摆放所需物品，核对漏项或清单外物品',actual,pending=not actual)
+
+
+def run(bundle, rows, facts, semantic, valid, issue, issues, office_objects):
     req=bundle['requirements'] if 'requirements' in bundle else {}
     amap=bundle.get('assertions',{})
     tools=bundle.get('tool_catalog',{}).get('tools',{})
@@ -562,14 +616,7 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
         check_action_coverage(key,r,a,issue,call_dim)
         check_labels(key,r,a,tools,issue,call_dim)
         if v4:
-            pts = r['感知识别考点']
-            visual = strings(pts) and any(p.strip().startswith('【视觉识别') for p in pts)
-            source = a.get('visual_truth')
-            if visual or 'visual_truth' in a:
-                if not (isinstance(source, dict) and set(source) == {'truth', 'image_source'}
-                        and all(text(v) and v.strip() not in ('N/A','待确认','无法判定')
-                                and not _MANUAL_EVIDENCE.search(v) for v in source.values())):
-                    issue('SCO06',key,'视觉真值只保留客观事实和当轮留图来源',pending=True)
+            check_perception(key, r, a, office_objects, reviews.get(key), issue)
         try:
             levels[key]=difficulty(a,key=key,legacy=not v4)
         except ValueError as exc:
@@ -624,7 +671,7 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
         counters['memory'].update(m['kind'] for m in a.get('memory',[]) if text(m.get('kind')))
     requested=set(entries['voice']+entries['builtin'])
     if v4:
-        requested.discard('set_output_light')
+        requested.difference_update(('set_output_light','identify_visible_people'))
     if req.get('cover_all_voice_tools'):
         if not requested:
             issue('TOL01','','要求全覆盖但缺少语音工具清单')

@@ -149,7 +149,7 @@ def row_fields(bundle):
 
 def dimension_stats(rows, names=DIMENSIONS, mandatory_speech=False):
     counts={d:sum(d in r.get('考察维度',[]) for r in rows) for d in names}
-    balanced=[d for d in names if not mandatory_speech or d!='语音表现']
+    balanced=[d for d in names if not mandatory_speech or d not in ('语音表现','感知识别')]
     return ({d:{'turns':n,'ratio':n/len(rows)} for d,n in counts.items()},
             {'spread':max(counts[d] for d in balanced)-min(counts[d] for d in balanced),
              'dimensions':balanced,
@@ -164,6 +164,10 @@ def semantic_template(bundle, batch_rules=None):
     if bundle.get('schema_version') in (3,4):
         result['turn_reviews']={row_id(r):dict(intent='',branch='',evidence='',context='',criteria='',safety=[])
                                 for r in bundle['rows'] if valid_identity(r)}
+    if bundle.get('schema_version') == 4:
+        for key, review in result['turn_reviews'].items():
+            if 'visual_truth' in bundle.get('assertions',{}).get(key,{}):
+                review['visual_objects']=[]
     novelty = novelty_report(bundle)
     if novelty['active']:
         result['novelty_review'] = {
@@ -705,12 +709,12 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                       and isinstance(semantic.get('reviewed_ids'), list) and all(isinstance(x,str) for x in semantic['reviewed_ids'])
                       and len(semantic['reviewed_ids']) == len(ids)
                       and set(semantic['reviewed_ids']) == set(ids) and isinstance(semantic.get('findings'), list))
+    rules = {r['id']:r for r in rulebook()}
     if not valid_semantic:
         issue('SEM01', '', '缺少覆盖当前全部轮次及本批反馈规则的语义复核记录', pending=True)
     else:
-        known = {r['id'] for r in rulebook()}
         for finding in semantic['findings']:
-            if (not isinstance(finding, dict) or not isinstance(finding.get('rule'),str) or not isinstance(finding.get('row_id'),str) or finding.get('rule') not in known
+            if (not isinstance(finding, dict) or not isinstance(finding.get('rule'),str) or not isinstance(finding.get('row_id'),str) or finding.get('rule') not in rules
                     or finding.get('row_id') not in by_id or not finding.get('message') or not finding.get('evidence')):
                 issue('SEM01', '', '语义发现缺少有效规则、位置、原文／判定证据');continue
             issue(finding['rule'], finding['row_id'], finding['message'], finding['evidence'], pending=finding.get('status') == '待确认',origin='代理语义复核')
@@ -718,7 +722,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     check_novelty(bundle,semantic,novelty,issue)
     audit={}
     if bundle['schema_version'] in (3,4) and len(by_id)==len(rows):
-        audit=quality.run(bundle,by_id,facts,semantic,valid_semantic,issue,issues)
+        audit=quality.run(bundle,by_id,facts,semantic,valid_semantic,issue,issues,rules['SCO06']['objects'])
         for x in issues:
             if x['row_id'] in by_id:
                 x['utterance']=by_id[x['row_id']]['对话文本']
