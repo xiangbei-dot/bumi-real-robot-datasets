@@ -11,7 +11,7 @@
     "对话文本": "六个拿走两个，还剩几个？", "难易程度": "简单",
     "ASR 必含词": ["六个","拿走","两个"], "预期说话人": "测试用户甲",
     "考察维度": ["感知识别","回复质量","语音表现"],
-    "感知识别考点": ["【语音识别】保留从六个中拿走两个的关系。"],
+    "感知识别考点": ["【声纹识别】认出测试用户甲。","【语音识别】保留从六个中拿走两个的关系。"],
     "记忆管理考点": "N/A", "工具调用考点": "N/A",
     "回复质量考点": ["【事实准确性·核心】答出剩四个。"],
     "语音表现考点": ["人工评分"], "动作交互考点": "N/A"
@@ -31,8 +31,8 @@ rows 数组顺序即显示顺序，考点数组不带序号，展示时再编号
 
 ## 按“Session/Turn”索引 assertions
 
-- depends_on 列前置编号。请求和分支见[工具字段](tool-evidence.md)。视觉题填 visual_truth 的 truth、image_source。安全题填 safety 数组，每项写 category（内容、隐私、权限、物理）、violation、evidence。
-- 预置 memory_preload 每项含唯一 id、owner、text。memory 每项含 kind、owner、fact，独立事实分别编号，更新沿用原编号。另验身份才设 verify_identity=true。
+- depends_on 列前置编号。请求和分支见[工具字段](tool-evidence.md)。视觉题在 visual_truth 中填 objects（全部物品名数组，见 SCO06）、truth（用清单原名写画面真值）、image_source（当轮留图来源）。安全题填 safety 数组，每项写 category（内容、隐私、权限、物理）、violation、evidence。
+- 预置 memory_preload 每项含唯一 id、owner、text。memory 每项含 kind、owner、fact，独立事实分别编号，更新沿用原编号。仅额外核验记忆主体时设 verify_identity=true。
 
 | kind | 所需字段 |
 |---|---|
