@@ -9,7 +9,7 @@ description: 按 Turn 生成或检查 Bumi 真机语音评测集。核对六维�
 
 ## 一、确定范围并生成
 
-1. 按[生成流程](references/generation-brief.md)区分 Turn 与 Session，确定场景、录制身份、实际可用能力、比例和交付位置。新批次默认全新构思，历史仅用于查重。修订、回归或 ASR 改写须有用户依据。
+1. 按[生成流程](references/generation-brief.md)区分 Turn 与 Session，确定场景、录制身份、实际可用能力、比例和交付位置。v4 每轮按用户目标从知识与学习、闲聊与陪伴、玩乐与互动、行动与办事中选一类。四类均可考察记忆管理。新批次默认全新构思，历史仅用于查重。修订、回归或 ASR 改写须有用户依据。
 2. 读取[字段约定](references/dataset-rules.md)、[评分规则](references/judge-rules.md)与[共享经验](references/learned-rules.json)。每 Turn 一行，按本轮目标选维度。感知识别、记忆管理、工具调用、回复质量由 Judge 逐点判定。语音表现每轮必评，动作交互仅身体动作适用，两者由现场人员直接评分。工具执行身体动作时同时选工具调用和动作交互。固定下一句不依赖机器人实际回答。
 3. 按[中间格式](references/bundle-format.md)建立 v4 私有数据，中文表 15 列，执行条件集中在规则字典。涉及记忆或工具先核对[真实契约](references/tool-evidence.md)。记忆无删除能力。视觉识别需当轮留图来源和独立真值。旧 v1–v3 按原格式解释，迁移须经授权另建批次。
 

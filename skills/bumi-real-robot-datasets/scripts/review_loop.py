@@ -27,6 +27,7 @@ quality = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(quality)
 
 DIMENSIONS = ('感知理解', '工具调用', '回复质量', '语音表现', '动作交互')
+V4_SCENARIOS = ('知识与学习', '闲聊与陪伴', '玩乐与互动', '行动与办事')
 V4_DIMENSIONS = ('感知识别', '记忆管理', '工具调用', '回复质量', '语音表现', '动作交互')
 V3_DIMENSIONS = ('感知理解', '调用管理', '回复质量', '语音表现', '动作交互')
 FIELDS = ['Session', 'Turn', '一级场景', '二级场景', '对话文本', '难易程度',
@@ -523,6 +524,13 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     scenarios = req.get('scenarios', [])
     if not isinstance(scenarios, list) or not scenarios or len(set(scenarios)) != len(scenarios):
         issue('CAT01', '', '须明确本批场景列表及顺序'); scenarios = []
+    if bundle['schema_version'] == 4:
+        invalid = [s for s in scenarios if s not in V4_SCENARIOS]
+        if invalid:
+            issue('CAT01', '', 'v4 本批场景只能从以下四类选择：' + '、'.join(V4_SCENARIOS), invalid)
+        for identity, row in by_id.items():
+            if row['一级场景'] not in V4_SCENARIOS:
+                issue('CAT01', identity, '按本轮用户目标选择一级场景，记忆考点单列在记忆管理', row['一级场景'])
     order = [scenarios.index(r['一级场景']) for r in by_id.values() if r['一级场景'] in scenarios]
     if any(r['一级场景'] not in scenarios for r in by_id.values()) or (not is_v2(bundle) and order != sorted(order)):
         issue('CAT01', '', '场景不在本批范围或排列乱序')
@@ -577,7 +585,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                     issue('SCO01',identity,dim+'缺少对应的结构化断言',pending=True)
                 if present and dim not in row['考察维度']:
                     issue('SCO02',identity,'存在对应断言，须选择'+dim+'并填写考点')
-        if memories and row['一级场景'] != req.get('memory_scenario', '个性化记忆'):
+        if bundle['schema_version'] != 4 and memories and row['一级场景'] != req.get('memory_scenario', '个性化记忆'):
             issue('CAT01', identity, '长期／短期记忆专项须归记忆场景')
         for memory in memories:
             if not isinstance(memory, dict) or memory.get('kind') not in (MEMORY_KINDS | ({'long_missing'} if bundle['schema_version'] in (3,4) else set())):
