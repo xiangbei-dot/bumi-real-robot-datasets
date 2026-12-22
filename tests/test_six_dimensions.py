@@ -161,7 +161,7 @@ class SixDimensions(unittest.TestCase):
             self.block(b, 'SCO04')
         b = data()
         tool(b, 'render_output', text='好', cues=[dict(kind='light', value='blue')])
-        self.ok(b)
+        self.block(b, 'TOL01')
         select(b, '动作交互', '实际挥手一次。')
         self.block(b, 'SCO05')
 
@@ -234,12 +234,12 @@ class SixDimensions(unittest.TestCase):
         select(b,'回复质量','【事实准确性】根据现场观察确认机器人走了三步。')
         self.block(b, 'SCO04')
 
-    def test_trial_scoring(self):
-        q = loop.quality
-        self.assertEqual(q.design_score(['通过','跳过']),2)
-        self.assertEqual(q.design_score(['通过','失败','未知']),1)
-        self.assertEqual(q.design_score(['通过','失败'],core=[1]),0)
-        self.assertEqual(q.design_score(['通过','未知']), '无法判定')
-        self.assertEqual(q.design_score(['跳过']), 'N/A')
-        self.assertEqual(q.design_mean([0,1,2,'N/A','无法判定']), 1)
-        self.assertIsNone(q.design_mean(['N/A','无法判定']))
+    def test_action_design_preserves_all_equal_points(self):
+        b = data()
+        tool(b, 'move_robot', direction='forward', steps=3)
+        actions = ['朝正前方移动。', '实际走三步。']
+        select(b, '动作交互', *actions)
+        plan = self.ok(b)['audit']['scoring_plan']['1/1']
+        self.assertEqual(plan['manual']['动作交互'], actions)
+        self.assertEqual(plan['manual']['语音表现'], ['人工评分'])
+        self.assertNotIn('动作交互', plan['judge'])
