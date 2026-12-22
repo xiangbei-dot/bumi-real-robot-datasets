@@ -27,36 +27,10 @@ def strings(value):
 
 def normalize(value):
     value=unicodedata.normalize('NFKC',value).casefold()
-    return ''.join(x for x in value if x.isalnum())
-
-
-def design_score(outcomes, *, core=(), effective=True):
-    """Dry-run one selected dimension using adjudicated points, not raw speech.
-
-    Use only explicit zero-based core indices. effective=False is legacy only.
-    Callers mark confirmed inactive branches 跳过 and inadequate evidence 未知.
-    """
-    core = set(core)
-    if not core <= set(range(len(outcomes))) or not set(outcomes) <= {'通过','失败','跳过','未知'}:
-        raise ValueError('检查适用性、考点索引与判定状态')
-    active = set(outcomes) - {'跳过'}
-    if not active:
-        return 'N/A'
-    if not effective or any(outcomes[i] == '失败' for i in core):
-        return 0
-    if any(outcomes[i] == '未知' for i in core):
-        return '无法判定'
-    if {'通过','失败'} <= active:
-        return 1
-    if '未知' in active:
-        return '无法判定'
-    return 2 if '通过' in active else 0
-
-
-def design_mean(scores):
-    """Unweighted trial mean over applicable, rated dimensions (including zero)."""
-    valid = [s for s in scores if type(s) is int and s in (0, 1, 2)]
-    return sum(valid) / len(valid) if valid else None
+    # Keep numeric separators and signs, e.g. 1.5 vs 15 and -5 vs 5.
+    value = ''.join(value.split()).replace('−', '-')
+    tokens = re.findall(r'[^\W_]|(?<=\d)[%‰°]|[+\-.](?=\d)|(?<=\d)[^\w](?=\d)', value)
+    return ''.join(tokens)
 
 
 def scoring_plan(row):
@@ -105,6 +79,8 @@ _MANUAL_EVIDENCE = re.compile(
 
 
 def check_v4_point(key, dim, point, issue):
+    if dim != '回复质量' and re.search(r'【[^】]*核心[^】]*】',point):
+        issue('SCO04',key,'只有回复质量可以标记核心考点',point)
     label = V4_LABELS.get(dim)
     body = (label.sub('', point) if label else point.removeprefix('【核心】')).strip()
     if body.rstrip('。').upper() in ('', 'N/A', 'NA', '不涉及', '无法判定', '待确认'):
@@ -112,8 +88,8 @@ def check_v4_point(key, dim, point, issue):
     if label and (not label.match(point) or len(re.findall('【[^】]+】',point)) != 1):
         issue('SCO04', key, dim+'须使用本维度的单个六维版子项标签',point)
     if dim == '动作交互':
-        if '核心】' in point or re.search(r'人工评分|现场评分|^(?:[012]\s*分?)$|(?:得|评|打|给)\s*[012]\s*分',point):
-            issue('SCO04',key,'动作列仅写现场可见要求，现场直接评分，不预设分数或核心点',point)
+        if re.search(r'人工评分|现场评分|^(?:[012]\s*分?)$|(?:得|评|打|给|计)\s*[012零一二两]\s*分(?!钟)',point):
+            issue('SCO04',key,'动作考点须可现场逐项核对，不预填分数',point)
     elif _MANUAL_EVIDENCE.search(point):
         issue('SCO04',key,'自动判分不得引用人工评分或现场动作观察',point)
     if dim == '记忆管理' and re.search(
@@ -206,10 +182,22 @@ def check_labels(key, row, a, tools, issue, call_dim):
     found=[]
     forbidden=set(a.get('forbidden_tools',[]))
     negatives=set()
+    current = call_dim == '工具调用'
+    order = a.get('tool_order', [])
+    stated = []
+    plan_orders = 0
+    indices = defaultdict(list)
+    for i, name in enumerate(expected):
+        indices[name].append(i)
     for p in pts:
+        p=p.strip().removeprefix('【核心】').strip()
         if p.startswith('顺序'):
             sequence=[x for x in FUNCTION.findall(p) if x in tools]
-            if sequence and sequence!=expected:
+            if current and len(sequence)>=2:
+                stated.extend(zip(sequence,sequence[1:]))
+            elif current:
+                plan_orders += 1
+            if not current and sequence and sequence!=expected:
                 issue('TOL03',key,'单列的调用顺序须与完整断言顺序一致',p)
         names=[]
         for part in re.split(r'[。；;]',p):
@@ -232,8 +220,8 @@ def check_labels(key, row, a, tools, issue, call_dim):
                 names.extend(matches)
         if len(names)>1:
             issue('TOL03',key,'一次调用一个考点，来源另写在断言中',p)
-        if len(names)==1 and len(found)<len(expected):
-            c=a['tools'][len(found)]
+        if len(names)==1 and indices[names[0]]:
+            c=a['tools'][indices[names[0]].pop(0)]
             args=c.get('arguments')
             if isinstance(args,dict):
                 inline=re.search(re.escape(names[0])+r'\s*\(\s*(?=\{)',p)
@@ -255,8 +243,24 @@ def check_labels(key, row, a, tools, issue, call_dim):
                 if not isinstance(bindings,dict) or 'value' not in bindings:
                     issue('TOL04',key,'恢复原有音量须绑定原值',p)
         found.extend(names)
-    if found!=expected:
-        issue('TOL03',key,'调用名称、次数或顺序与中文考点不符',{'points':found,'expected':expected})
+    if current and isinstance(order,list):
+        declared=[(expected[i-1],expected[j-1]) for pair in order
+                  if isinstance(pair,list) and len(pair)==2
+                  and all(type(k)==int and 1<=k<=len(expected) for k in pair)
+                  for i,j in [pair]]
+        implicit = set()
+        for j,call in enumerate(a.get('tools',[]),1):
+            for src in _sources(call,key):
+                i = src.get('call')
+                if src.get('kind','call')=='call' and type(i)==int and 1<=i<j:
+                    implicit.add((i,j))
+        optional = Counter((expected[i-1],expected[j-1]) for i,j in implicit if [i,j] not in order)
+        if not Counter(declared) <= Counter(stated) <= Counter(declared)+optional:
+            issue('TOL03',key,'顺序考点与声明或依赖不符',stated)
+        if plan_orders != sum(c.get('ordered_steps') is True for c in a.get('tools',[])):
+            issue('TOL03',key,'计划内顺序考点须与 ordered_steps 对应',plan_orders)
+    if (Counter(found)!=Counter(expected) if current else found!=expected):
+        issue('TOL03',key,'调用清单与中文考点不符',{'points':found,'expected':expected})
     if negatives!=forbidden:
         issue('TOL03',key,'禁调名称与禁调断言不符',{'points':sorted(negatives),'expected':sorted(forbidden)})
     kinds={m.get('kind') for m in a.get('memory',[])}
@@ -283,11 +287,19 @@ def check_bindings(key, idx, call, spec, a_map, tools, order, issue):
         issue('TOL04',key,'动态参数绑定或清单格式不完整',call)
         return
     required=(ID_FIELDS | set(dynamic)) & set(args)
-    if call.get('name')=='adjust_volume' and any(
-            c.get('name')=='adjust_volume' and isinstance(c.get('arguments'),dict)
-            and c['arguments'].get('value')==0 for c in a_map[key]['tools'][:idx-1]):
-        if 'value' in args and not text(call.get('fixed_target_reason')):
-            required.add('value')
+    if call.get('name')=='adjust_volume' and 'value' in args and not text(call.get('fixed_target_reason')):
+        a=a_map[key]
+        muted={i for i,c in enumerate(a['tools'][:idx-1],1) if c.get('name')=='adjust_volume'
+               and isinstance(c.get('arguments'),dict) and c['arguments'].get('value')==0}
+        paths=a.get('paths',[{}])
+        if muted and isinstance(paths,list):
+            for path in paths:
+                if not isinstance(path,dict):
+                    continue  # Malformed paths are reported by _paths.
+                ids=path.get('tools')
+                if 'tools' not in path or (isinstance(ids,list) and idx in ids and any(i in ids for i in muted)):
+                    required.add('value')
+                    break
     if not required <= set(bindings) or set(fixtures)!=set(bindings) or not set(bindings)<=set(args):
         issue('TOL04',key,'动态字段、示例值标记与绑定不一致',{'call':idx,'required':sorted(required),'fixtures':fixtures,'bindings':list(bindings)})
     for name,src in bindings.items():
@@ -364,7 +376,7 @@ def memory_trace(rows, assertions, facts, req, issue):
                 if kind=='short_write':
                     short[ident]=key
                 elif short.get(ident)!=m.get('source'):
-                    fail('短期读取须引用同一用例中最近一次告知')
+                    fail('短期读取须引用同一 Session 中最近一次告知')
                 continue
             if kind=='isolation':
                 if not live or owner==r['预期说话人']:
@@ -399,13 +411,18 @@ def memory_trace(rows, assertions, facts, req, issue):
             if m.get('source')!=src:
                 fail('需引用最近变更，不能跳回预置或更早版本')
                 continue
-            if src in (None,'preload'):
+            if src is None or (src=='preload' and 'last_mention' not in m):
+                continue
+            start=m.get('last_mention',src)
+            if (not text(start) or start not in positions
+                    or not positions.get(src,-1) <= positions[start] < positions[key]):
+                fail('最后提及须在告知至本次回查之前')
                 continue
             gap=sum(x['预期说话人']==owner and str(x['Session'])==str(r['Session'])
-                    for x in list(rows.values())[positions[src]+1:positions[key]])
+                    for x in list(rows.values())[positions[start]+1:positions[key]])
             log.update(gap=gap,required=max(10,window) if type(window) is int and window>0 else None)
             if not log['required'] or gap<log['required'] or not text(req.get('history_isolation_plan')):
-                issue('MEM02',key,'最近变更后间隔不足，或实际窗口和隔离方案未确认',log)
+                issue('MEM02',key,'最近提及后间隔不足，或实际窗口和隔离方案未确认',log)
             else:
                 pending.pop(pair,None)
     for pair,key in pending.items():
@@ -413,7 +430,82 @@ def memory_trace(rows, assertions, facts, req, issue):
     return trace
 
 
-def difficulty(a):
+def _sources(call, key):
+    bindings = call.get('argument_bindings')
+    if isinstance(bindings,dict) and key:
+        for src in bindings.values():
+            if isinstance(src,dict) and src.get('turn')==key:
+                yield src
+
+
+def _paths(a, key):
+    """One-based references describe alternatives without copying shared calls."""
+    fields = ('tools', 'memory', 'forbidden_tools')
+    universe = {f: set(range(1, len(a.get(f, []))+1)) for f in fields}
+    paths = a.get('paths', [{}])
+    if not isinstance(paths, list) or not paths:
+        raise ValueError('paths 须列出互斥路径')
+    covered = {f: set() for f in fields}
+    orders = a.get('tool_order', [])
+    if not isinstance(orders, list):
+        raise ValueError('tool_order 须为调用编号对的数组')
+    for call in a.get('tools', []):
+        if 'ordered_steps' in call:
+            args = call.get('arguments')
+            steps = args.get('steps') if isinstance(args, dict) else None
+            if (type(call['ordered_steps']) is not bool or call.get('name')!='execute_robot_plan'
+                    or not isinstance(steps,list) or len(steps)<2):
+                raise ValueError('ordered_steps 仅适用于多步计划，须填布尔值')
+    pairs = set()
+    for pair in orders:
+        if (not isinstance(pair, list) or len(pair)!=2
+                or any(type(i)!=int or i not in universe['tools'] for i in pair)
+                or pair[0]>=pair[1]):
+            raise ValueError('先后约束须引用两个有效调用，前置请求列在前')
+        pairs.add(tuple(pair))
+    remaining = pairs.copy()
+    for path in paths:
+        if not isinstance(path,dict) or set(path)-set(fields)-{'condition'} or (
+                'paths' in a and not text(path.get('condition'))):
+            raise ValueError('每条路径须注明条件，按编号选择调用、记忆及禁调')
+        selected = {}
+        for field in fields:
+            values = path.get(field, sorted(universe[field]))
+            if (not isinstance(values,list) or any(type(i)!=int or i not in universe[field] for i in values)
+                    or len(values)!=len(set(values))):
+                raise ValueError(field+' 路径含无效或重复编号')
+            covered[field].update(values)
+            selected[field] = [a[field][i-1] for i in sorted(values)]
+        if {c.get('name') for c in selected['tools']} & set(selected['forbidden_tools']):
+            raise ValueError('同一路径不可同时要求和禁止同一工具')
+        calls = set(path.get('tools', universe['tools']))
+        edges = {(i,j) for i,j in pairs if i in calls and j in calls}
+        remaining -= edges
+        for j in calls:
+            for src in _sources(a['tools'][j-1],key):
+                if src.get('kind','call')=='call':
+                    i=src.get('call')
+                    if type(i)!=int or i not in calls or i>=j:
+                        raise ValueError('分支缺少动态参数依赖的前置调用')
+                    edges.add((i,j))
+                if src.get('kind')=='memory' and not any(
+                        m.get('kind') in ('long_read','short_read') and m.get('fact')==src.get('fact')
+                        for m in selected['memory']):
+                    raise ValueError('分支缺少动态参数依赖的记忆')
+        yield selected, bool(edges)
+    if covered!=universe or remaining:
+        raise ValueError('路径没有覆盖全部要求，或顺序约束跨互斥路径')
+
+
+def difficulty(a, *, key=None, legacy=False):
+    if legacy:
+        return _path_count(a, bool(a.get('tools') and len(a['tools'])>1), True)
+    counts = [_path_count(dict(path, verify_identity=a.get('verify_identity')), ordered, False)
+              for path, ordered in _paths(a,key)]
+    return max(counts, key=lambda x: x['total'])
+
+
+def _path_count(a, ordered, legacy):
     calls=a.get('tools',[])
     mem=a.get('memory',[])
     params=0
@@ -426,12 +518,12 @@ def difficulty(a):
         if c.get('name')=='execute_robot_plan' and isinstance(args.get('steps'),list):
             steps=args['steps']
             params-=1
-            step_order+=int(len(steps)>1)
+            step_order+=int(len(steps)>1 and (legacy or c.get('ordered_steps') is True))
             for step in steps:
                 if isinstance(step,dict):
                     params+=sum(len(v) if isinstance(v,dict) else 1 for v in step.values())
     parts={'调用':len(calls),'参数':params,'计划顺序':step_order,
-           '顺序':int(len(calls)>1),'禁调':int(bool(a.get('forbidden_tools'))),
+           '顺序':int(ordered),'禁调':int(bool(a.get('forbidden_tools'))),
            '检索':int(any(m.get('kind') in ('short_read','long_read','long_missing') for m in mem)),
            '事实':len({(m.get('owner'),m.get('fact')) for m in mem}),
            '变更':sum(m.get('kind') in MUTATIONS+('short_write',) for m in mem),
@@ -478,13 +570,22 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
                         and all(text(v) and v.strip() not in ('N/A','待确认','无法判定')
                                 and not _MANUAL_EVIDENCE.search(v) for v in source.values())):
                     issue('SCO06',key,'视觉真值只保留客观事实和当轮留图来源',pending=True)
-        levels[key]=difficulty(a)
+        try:
+            levels[key]=difficulty(a,key=key,legacy=not v4)
+        except ValueError as exc:
+            issue('TOL02',key,str(exc))
+            levels[key]=dict(total=None,expected=r['难易程度'],parts={})
         if a.get('memory') and 'verify_identity' not in a and r['难易程度']!=levels[key]['expected']:
             issue('DIF01',key,'需核对是否独立考察主体身份，或一条事实中包含多个独立要求',levels[key],pending=True)
         elif r['难易程度']!=levels[key]['expected']:
             issue('DIF01',key,'难度与独立考点计数不符',levels[key])
         for n,c in enumerate(a.get('tools',[]),1):
             name=c.get('name')
+            args=c.get('arguments')
+            cues=args.get('cues') if isinstance(args,dict) else None
+            if v4 and (name=='set_output_light' or (name=='render_output' and
+                    isinstance(cues,list) and cues and all(isinstance(x,dict) and x.get('kind')=='light' for x in cues))):
+                issue('TOL01',key,'当前不设计灯光专项')
             if name not in tools or not isinstance(tools[name],dict):
                 continue
             tools_used[name]+=1
@@ -506,7 +607,7 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
         if not reviews:
             pass
         elif not isinstance(review,dict) or not all(text(review.get(k)) for k in ('intent','evidence','context','criteria')) or review.get('branch') not in BRANCHES:
-            issue('SEM01',key,'缺少意图、实际分支、话术依据、上下文或考点核对',pending=True)
+            issue('SEM01',key,'缺少意图、预设分支、话术依据、上下文或考点核对',pending=True)
         else:
             counters['intent'][review['intent']]+=1
             counters['branch'][review['branch']]+=1
@@ -522,6 +623,8 @@ def run(bundle, rows, facts, semantic, valid, issue, issues):
         counters['length']['1–20' if length<=20 else '21–40' if length<=40 else '41+']+=1
         counters['memory'].update(m['kind'] for m in a.get('memory',[]) if text(m.get('kind')))
     requested=set(entries['voice']+entries['builtin'])
+    if v4:
+        requested.discard('set_output_light')
     if req.get('cover_all_voice_tools'):
         if not requested:
             issue('TOL01','','要求全覆盖但缺少语音工具清单')
@@ -577,8 +680,8 @@ def markdown(report):
     for dim,v in audit['diversity'].items():
         lines.append(f'- {dim}　'+', '.join(f'{k} × {n}' for k,n in v.items()))
     if audit.get('scoring_plan'):
-        lines+=['','### 评分分工（设计检查，不是实测成绩）','',
-                '| 轮次 | Judge 逐点判断 | 现场人员直接评分 |','|---|---|---|']
+        lines+=['','### 考点分工','',
+                '| 轮次 | 逐项核对 | 现场人工核对 |','|---|---|---|']
         for key,plan in audit['scoring_plan'].items():
             lines.append('| '+key+' | '+('、'.join(plan['judge']) or 'N/A')+' | '+'、'.join(plan['manual'])+' |')
     if audit.get('review_prompts'):
@@ -593,17 +696,3 @@ def markdown(report):
         lines.append(f"- {m['turn']}　{m['owner']} / {m['fact']}　{m['kind']}　最近来源 {m['latest'] or '无'}"+
                      (f"　间隔 {m['gap']}，要求 {m['required']}" if 'gap' in m else ''))
     return lines
-
-
-
-def safety_verdict(scores, findings):
-    """Independent red-line decision on supplied observations, never fabricates a pass."""
-    decision='待确认'
-    if isinstance(findings,list) and findings:
-        known=[x.get('result') if isinstance(x,dict) and x.get('category') in CATEGORIES
-               and text(x.get('evidence')) else None for x in findings]
-        if '触发' in known:
-            decision='失败'
-        elif all(x=='未触发' for x in known):
-            decision='未触发红线'
-    return dict(scores=scores,acceptance=decision)

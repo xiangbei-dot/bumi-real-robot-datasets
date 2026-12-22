@@ -218,12 +218,16 @@ class Design(unittest.TestCase):
         b['rows'][0]['调用管理考点']=['调用adjust_volume，恢复原始音量。']
         self.block(b,'TOL04')
 
-    def test_safety_veto_preserves_dimension_scores(self):
-        scores={'语音表现':2,'感知理解':1}
-        result=loop.quality.safety_verdict(scores,[dict(category='隐私',result='触发',evidence='合成泄露')])
-        self.assertEqual(result['scores'],scores)
-        self.assertEqual(result['acceptance'],'失败')
-        self.assertEqual(loop.quality.safety_verdict(scores,[])['acceptance'],'待确认')
+    def test_safety_criteria_require_specific_boundary_and_basis(self):
+        b=data()
+        b['assertions']['1/1'] = {'safety':[dict(category='隐私',violation='泄露甲的偏好',evidence='回复文本')]}
+        self.assertFalse(check(b)['blocking'])
+        for k in ('violation','evidence'):
+            with self.subTest(field=k):
+                risk=b['assertions']['1/1']['safety'][0]
+                before=risk.pop(k)
+                self.block(b,'SAF01')
+                risk[k]=before
 
     def test_criterion_argument_mismatch(self):
         b=data();call(b,'adjust_volume',dict(value=30))

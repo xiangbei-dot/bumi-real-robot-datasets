@@ -8,6 +8,7 @@ import argparse
 import importlib.util
 import contextlib
 import copy
+from decimal import Decimal, ROUND_CEILING
 import difflib
 import hashlib
 import html
@@ -170,8 +171,8 @@ def semantic_template(bundle, batch_rules=None):
             'reviewed_history_batches': [],
             'candidate_decisions': [{'candidate_id':c['candidate_id'], 'verdict':'pending', 'reason':''}
                                     for c in novelty['candidates']],
-            'instruction':'全量对照当前及历史话术、整例情境、事实组合与剧情；文字候选并非全部语义重复。'
-                          '每对候选填distinct/duplicate/authorized_reuse及理由；授权复用还须authorization原始授权依据。'
+            'instruction':'全量对照当前及历史话术、整个 Session 的情境、事实组合与剧情；文字候选并非全部语义重复。'
+                          '逐对写结论与理由。批内对照或不同语境的承接句用 contrast，说明变量和预期差异。'
                           '低文字相似的语义重复也写入findings，rule=NOV02，附双方位置及原文。'}
     return result
 
@@ -188,7 +189,7 @@ def novelty_report(bundle):
               'history_sources':[], 'cross_batch_checked':False, 'candidates':[], 'errors':[]}
     if not active:return report  # Preserve legacy v1 evidence; not a novelty certification.
     if not isinstance(meta,dict):
-        report['errors'].append('v2 及以上须声明novelty生成模式、历史对照范围和私有历史快照');return report
+        report['errors'].append('须声明生成模式及查重范围');return report
     mode,scope,history = meta.get('mode'),meta.get('history_scope'),meta.get('history')
     report.update(mode=mode,history_scope=scope,scope_note=meta.get('scope_note',''))
     if mode not in ('new','revision','regression','asr_rewrite'):
@@ -228,7 +229,7 @@ def novelty_report(bundle):
         report['errors'].append('当前行的编号或话术无效，未执行查重');return report
     report['cross_batch_checked'] = scope=='provided'
     def clean(text):
-        return ''.join(c for c in unicodedata.normalize('NFKC',text).casefold() if c.isalnum())
+        return quality.normalize(text)
     def add(kind,left,right,bid):
         lt='\n'.join(r['对话文本'] for r in left);rt='\n'.join(r['对话文本'] for r in right)
         a,b=clean(lt),clean(rt)
@@ -238,7 +239,8 @@ def novelty_report(bundle):
         if a!=b and score<0.65:return
         item={'kind':kind,'current_ids':[row_id(r) for r in left],
               'reference_batch':bid,'reference_ids':[row_id(r) for r in right],
-              'current_text':lt,'reference_text':rt,'similarity':round(score,4),'exact':a==b}
+              'current_text':lt,'reference_text':rt,'similarity':round(score,4),'exact':a==b,
+              'match':'verbatim' if lt==rt else 'normalized' if a==b else 'similar'}
         item['candidate_id']=digest(item)[:24];report['candidates'].append(item)
     for i,left in enumerate(current):
         for right in current[i+1:]:add('turn',[left],[right],'current')
@@ -286,6 +288,13 @@ def check_novelty(bundle, semantic, report, issue):
         reason=d.get('reason');auth=d.get('authorization')
         if not fresh and v=='authorized_reuse' and isinstance(reason,str) and reason.strip() and isinstance(auth,str) and auth.strip():
             c['decision']={'verdict':v,'reason':reason,'authorization':auth};continue
+        if (v=='contrast' and bundle['schema_version']==4 and c['kind']=='turn'
+                and c['reference_batch']=='current'
+                and all(quality.text(d.get(k)) for k in ('reason','variable'))
+                and quality.strings(d.get('expected')) and len(d['expected'])==2
+                and len({quality.normalize(x) for x in d['expected']})==2):
+            c['decision']={k:d[k] for k in ('verdict','reason','variable','expected')}
+            continue
         if v=='distinct' and not c['exact'] and isinstance(reason,str) and reason.strip():
             c['decision']={'verdict':v,'reason':reason};continue
         c['decision']={'verdict':v or 'pending','reason':reason or ''}
@@ -423,6 +432,20 @@ def dependency_graph(bundle):
     return graph
 
 
+def sample_count(req, total):
+    if 'sample_ratio' in req:
+        if 'sample_size' in req:
+            raise LoopError('抽检数量与比例只填一项')
+        ratio = req['sample_ratio']
+        if type(ratio) not in (int, float) or not 0 < ratio <= 1:
+            raise LoopError('抽检比例须大于 0 且不超过 1')
+        return int((Decimal(str(ratio)) * total).to_integral_value(rounding=ROUND_CEILING))
+    size = req.get('sample_size', 20)
+    if type(size) is not int or size < 1:
+        raise LoopError('抽检数量须为正整数')
+    return size
+
+
 def check_bundle(bundle, semantic=None, batch_rules=None):
     issues = []
     def issue(rule, identity, message, evidence=None, pending=False, blocking=True, origin='程序'):
@@ -431,7 +454,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     if not isinstance(bundle, dict) or not isinstance(bundle.get('rows'), list) or not bundle['rows']:
         return {'blocking': True, 'issues': [{'rule': 'STR01', 'message': 'rows必须为非空数组', 'blocking': True}], 'checked_rounds': 0}
     if type(bundle.get('schema_version')) is not int or bundle['schema_version'] not in (1,2,3,4):
-        return {'blocking':True,'issues':[{'rule':'STR01','message':'新生成使用 schema_version=4，旧版仅支持 1、2、3','blocking':True}],'checked_rounds':len(bundle['rows'])}
+        return {'blocking':True,'issues':[{'rule':'STR01','message':'检查文件需指定 schema_version=4','blocking':True}],'checked_rounds':len(bundle['rows'])}
     malformed = shape_problems(bundle)
     if malformed:
         for message in malformed:issue('STR01', '', message)
@@ -439,6 +462,10 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     rows = bundle['rows']; req = bundle.get('requirements', {})
     if not isinstance(req, dict):
         issue('STR01', '', 'requirements必须是对象'); req = {}
+    try:
+        sample_count(req, len(rows))
+    except LoopError as exc:
+        issue('STR02', '', str(exc))
     ids = []; by_id = {}; cases = {}; positions = {}
     for index, row in enumerate(rows):
         if not isinstance(row, dict) or any(k not in row for k in row_fields(bundle)):
@@ -496,20 +523,20 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                 elif (not isinstance(points,list) or not points
                       or any(not isinstance(p,str) or not p.strip() or p.strip() in ('N/A','无法判定') for p in points)):
                     issue('SCO02',identity,'选中维度须有非空考点列表，不得填N/A',d)
-            if '客观考点' in row or '主观考点' in row:issue('SCO02',identity,'v2 及以上不再使用主观/客观考点列')
+            if '客观考点' in row or '主观考点' in row:issue('SCO02',identity,'请按维度分列')
         member = req.get('member_speaker')
         if member and row['预期说话人'] not in (member, req.get('visitor_label', '未登记访客')):
             issue('HUM01', identity, '说话人与本批登记主体／访客不符')
     for sid, group in cases.items():
         if [int(r['Turn']) for r in group] != list(range(1, len(group) + 1)):
-            issue('STR01', sid, '同用例轮次不连续')
+            issue('STR01', sid, '同 Session 轮次不连续')
         idx = [i for i, r in enumerate(rows) if isinstance(r, dict) and str(r.get('Session')) == sid]
         if idx != list(range(min(idx), max(idx) + 1)):
-            issue('STR01', sid, '同用例不相邻')
+            issue('STR01', sid, '同 Session 不相邻')
         if not is_v2(bundle) and len({r['一级场景'] for r in group}) != 1:
-            issue('CAT01', sid, '一个用例跨越多个一级场景')
+            issue('CAT01', sid, '一个 Session 跨越多个一级场景')
         if not is_v2(bundle) and len({r['难易程度'] for r in group}) != 1:
-            issue('SCO01', sid, '同用例难度不一致')
+            issue('SCO01', sid, '同 Session 难度不一致')
     if 'target_sessions' in req:
         count=req['target_sessions']
         if type(count) is not int or count!=len(cases):
@@ -527,7 +554,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     if bundle['schema_version'] == 4:
         invalid = [s for s in scenarios if s not in V4_SCENARIOS]
         if invalid:
-            issue('CAT01', '', 'v4 本批场景只能从以下四类选择：' + '、'.join(V4_SCENARIOS), invalid)
+            issue('CAT01', '', '本批场景只能从以下四类选择：' + '、'.join(V4_SCENARIOS), invalid)
         for identity, row in by_id.items():
             if row['一级场景'] not in V4_SCENARIOS:
                 issue('CAT01', identity, '按本轮用户目标选择一级场景，记忆考点单列在记忆管理', row['一级场景'])
@@ -612,7 +639,7 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                 if kind == 'short_read':
                     window = req.get('short_term_window')
                     if str(by_id[source]['Session']) != str(row['Session']):
-                        issue('MEM01', identity, '短期专项不能依赖其他用例的短期上下文')
+                        issue('MEM01', identity, '短期专项不能依赖其他 Session 的短期上下文')
                     elif type(window) is not int or window < 1:
                         issue('MEM01', identity, '短期专项实际窗口未确认', pending=True)
                     else:
@@ -815,7 +842,7 @@ def stratified_sample(bundle, pool, size, cycle, covered_ids=()):
 
 
 def write_report(run, report, batch=None):
-    lines=['# 数据集质量检查','',f"全量检查：{report['checked_rounds']}轮／{report.get('cases',0)}个用例。",
+    lines=['# 数据集质量检查','',f"全量检查：{report['checked_rounds']}轮／{report.get('cases',0)} 个 Session。",
            '检查尚未通过。' if report['blocking'] else '当前设计检查通过，不代表机器人实测通过。',
            '合成演示／测试运行：'+str(report.get('synthetic',False)),
            '', '| 规则 | 位置 | 结论 | 判定依据 |','| --- | --- | --- | --- |']
@@ -923,8 +950,8 @@ def sample_run(run, semantic):
                                      'message':'抽样期间规则或提示词变化，请按当前版本重新全量复核','evidence':None})
         write_json(run/'check-report.json',report);write_report(run,report)
         if report['blocking']:raise LoopError('全量检查尚有不通过或阻断性待确认项，请查看check-report.md')
-        ids=row_ids(bundle);size=bundle['requirements'].get('sample_size',20)
-        if type(size) is not int or not 1<=size<=200:raise LoopError('sample_size须为1—200，默认20')
+        ids = row_ids(bundle)
+        size = sample_count(bundle['requirements'], len(ids))
         number=len(state['batches'])+1;identity=f'batch-{number:03d}'
         failed=failed_review_ids(state,ids)
         if bundle['schema_version'] in (3,4):
@@ -1148,7 +1175,7 @@ def review_html(run, token, nonce='preview'):
     parts=['<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">',
            '<title>真机数据集人工抽检</title><style>body{font:16px/1.6 system-ui;max-width:1000px;margin:32px auto;padding:0 16px;color:#17202a}article{border:1px solid #ccd1d1;padding:20px;margin:20px 0;border-radius:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere}textarea{width:95%;min-height:70px}select,input,button{font:inherit;padding:8px}small{color:#566573}summary{cursor:pointer;color:#15615a;margin:8px 0}aside{position:sticky;top:0;background:#e9f5f2;padding:12px;border-bottom:1px solid #96c7bd}button{background:#14665f;color:white;border:none;border-radius:6px}article{background:white}body{background:#f8fafb}h2{font-size:19px}li{margin:5px 0}</style>',
            '<h1>人工抽检</h1>',f'<p>第{batch.get("review_round",len(state["batches"]))}轮，共{len(batch["new_ids"])+len(batch["regression_ids"])}个Turn：修复复核{len(batch["regression_ids"])}个，新抽检{len(batch["new_ids"])}个。</p>',
-           '<p>按话术轮数核验。展开可看整用例用户话术、预置及结构化考点；没有机器人实际回答时，检查数据设计。每项都明确选择后提交。</p>',
+           '<p>按话术轮数核验。展开可看整个 Session 的话术、预置及结构化考点；没有机器人实际回答时，检查数据设计。每项都明确选择后提交。</p>',
            '<form method="post" action="/submit">',f'<input type="hidden" name="token" value="{esc(token)}">',
            f'<input type="hidden" name="batch_id" value="{esc(batch["id"])}">',
            f'<input type="hidden" name="dataset_hash" value="{esc(batch["dataset_hash"])}">',
@@ -1171,11 +1198,11 @@ def review_html(run, token, nonce='preview'):
             for d in dimensions(bundle):
                 points=criteria_for(bundle,row)[d]
                 if bundle['schema_version'] in (3,4) and d=='语音表现' and points==['人工评分']:
-                    criterion_html+='<p><strong>语音表现：人工评分</strong>（实测时由人直接选 2、1 或 0 分，备注选填）</p>'
+                    criterion_html+='<p><strong>语音表现：人工评分</strong></p>'
                     continue
                 if bundle['schema_version']==4 and d=='动作交互' and points!='N/A':
-                    criterion_html+='<p><strong>动作交互：人工评分</strong>（按现场表现直接评整维，以下为观察提示）</p>'
-                    criterion_html+='<ul>'+''.join('<li>'+esc(p)+'</li>' for p in points)+'</ul>'
+                    criterion_html+='<p><strong>动作交互：人工评分</strong>（逐项核对，考点平级）</p>'
+                    criterion_html+='<ol>'+''.join('<li>'+esc(p)+'</li>' for p in points)+'</ol>'
                     continue
                 criterion_html+=('<p>'+esc(d)+'：N/A</p>' if points=='N/A' else
                                  '<p><strong>'+esc(d)+'</strong></p><ol>'+''.join('<li>'+esc(p)+'</li>' for p in points)+'</ol>')
@@ -1184,7 +1211,7 @@ def review_html(run, token, nonce='preview'):
         parts += ['<article>',f'<h2>{esc(identity)} · {esc(row["一级场景"])} · {"修复回归" if identity in batch["regression_ids"] else "新抽样"}</h2>',
                   f'<p>{esc(row["对话文本"])}</p>',f'<p>说话人：{esc(row["预期说话人"])}；难度：{esc(row["难易程度"])}</p>',
                   criterion_html,
-                  '<details><summary>查看整例及依赖、考点、预置与工具来源</summary><pre>'+esc(json.dumps(context,ensure_ascii=False,indent=2))+'</pre></details>',
+                  '<details><summary>查看完整 Session 及依赖、考点、预置与工具来源</summary><pre>'+esc(json.dumps(context,ensure_ascii=False,indent=2))+'</pre></details>',
                   '<details><summary>本批反馈规则</summary><pre>'+esc(json.dumps(state['batch_rules'],ensure_ascii=False,indent=2))+'</pre></details>']
         dialog=''.join('<li>'+esc(row_id(item))+'　'+esc(item['预期说话人'])+'　'+esc(item['对话文本'])+'</li>' for item in context['context'])
         parts.append('<details><summary>对话顺序与前置话术</summary><ol>'+dialog+'</ol></details>')
@@ -1200,7 +1227,7 @@ def review_html(run, token, nonce='preview'):
             parts.append('<strong>本轮改动</strong><ul>'+(diff or '<li>表格本行未变，请核对关联条件和说明。</li>')+'</ul><p>'+
                          esc(repair.get('cause',''))+' '+esc(repair.get('unchanged_reason',''))+'</p>')
             parts += ['<p>上批反馈：'+esc(previous.get('note',''))+'</p>',
-                      '<details><summary>修改前后对照（含同用例关联字段）</summary><strong>修改前</strong><pre>'+esc(json.dumps(old_context,ensure_ascii=False,indent=2))+'</pre>',
+                      '<details><summary>修改前后对照（含同 Session 关联字段）</summary><strong>修改前</strong><pre>'+esc(json.dumps(old_context,ensure_ascii=False,indent=2))+'</pre>',
                       '<strong>修改后</strong><pre>'+esc(json.dumps(context,ensure_ascii=False,indent=2))+'</pre></details>']
             if old_batch['rules_hash']!=batch['rules_hash']:
                 if old_batch.get('rules_snapshot'):

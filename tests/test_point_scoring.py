@@ -27,25 +27,6 @@ class PointScoringTests(unittest.TestCase):
         self.assertFalse(errors('回复质量','【需求满足】明确拒绝透露他人信息。'))
         self.assertFalse(errors('调用管理','禁止调用未授权操作。'))
 
-    def test_core_and_ordinary(self):
-        self.assertEqual(q.design_score(['失败','通过'], core={0}), 0)
-        self.assertEqual(q.design_score(['通过','失败'], core={0}), 1)
-        self.assertEqual(q.design_score(['失败','通过']), 1)
-        self.assertEqual(q.design_score(['通过','通过'], effective=False), 0)
-
-    def test_branch_and_missing_evidence(self):
-        self.assertEqual(q.design_score(['跳过','通过'],core={0}), 2)
-        self.assertEqual(q.design_score(['跳过','失败']), 0)
-        self.assertEqual(q.design_score(['跳过']), 'N/A')
-        self.assertEqual(q.design_score(['通过','未知']), '无法判定')
-        self.assertEqual(q.design_score(['通过','失败','未知']), 1)
-        self.assertEqual(q.design_score(['通过','失败','未知'],core={2}), '无法判定')
-        self.assertEqual(q.design_score(['失败','未知'],core={0}), 0)
-        with self.assertRaises(ValueError):
-            q.design_score(['错字'])
-        with self.assertRaises(ValueError):
-            q.design_score(['通过'],core={1})
-
     def test_do_not_ignore_positive_clause(self):
         self.assertFalse(errors('回复质量','【内容准确】不编造年龄，说明现有信息不足。'))
 
@@ -53,6 +34,3 @@ class PointScoringTests(unittest.TestCase):
         for guard in ['不把未提供的结局当事实。','不虚称已经完成。','不把未确认的信息说成事实。']:
             with self.subTest(guard=guard):
                 self.assertIn('SCO04',errors('回复质量','【内容准确】'+guard))
-
-    def test_skip_before_reply_gate(self):
-        self.assertEqual(q.design_score(['跳过'],effective=False),'N/A')
