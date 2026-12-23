@@ -8,7 +8,7 @@
 
 | kind | 来源要求 |
 |---|---|
-| call | turn、call、field 指向先前调用的 result_fields。提醒 ID、revision、checkpoint_id 绑定对应结果。 |
+| call | turn、call、field 指向先前调用的 result_fields。提醒 ID、revision 绑定对应结果。 |
 | memory | turn、fact、field 指向有效读取，调用 condition 写明唯一有效条件。 |
 | initial | evidence 写明初态依据。恢复原音量用原始读数，静音后改指定值写 fixed_target_reason。 |
 | request | request_id 绑定单次逻辑请求的 scope，reuse_on_retry 为 true。 |

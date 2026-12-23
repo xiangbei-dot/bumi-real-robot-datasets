@@ -7,9 +7,9 @@
     "rule": "台词只讲用户目标。",
     "generation": "技术条件移至字典。",
     "check": "普通用户会这样说吗？",
-    "bad_example": "有可用断点才恢复。",
-    "good_example": "接着走完刚才那段吧。",
-    "source": "恢复动作台词混入内部条件"
+    "bad_example": "把 steps 设为三。",
+    "good_example": "往前走三步就停。",
+    "source": "动作话术混入内部参数"
   },
   {
     "id": "LR002",

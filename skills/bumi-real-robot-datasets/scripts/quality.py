@@ -128,9 +128,21 @@ def check_points(key, row, issue, *, v4=False):
             seen.add(body)
 
 
-MOTION_TOOLS = frozenset({
-    'move_robot', 'stop_robot_motion', 'resume_robot_motion',
-})
+MOTION_CONTROLS = frozenset({'stop_robot_motion', 'resume_robot_motion'})
+MOTION_TOOLS = MOTION_CONTROLS | {'move_robot'}
+
+# Flag explicit timing dependencies only. Story continuations and game rules may span turns.
+MID_ACTION = re.compile(
+    r'(?:中间|中途|跳到一半|走到一半).{0,8}喊停|(?:中段|执行中|还没做完).{0,6}(?:插入|录制|说出)下一轮'
+    r'|上轮(?:动作|计划)(?:仍在|正在|执行中)|上轮暂停回执|上轮断点'
+)
+UNFINISHED = re.compile(
+    r'从.{0,8}停下的地方.{0,6}[演跳走做]|没[跳走演]完的.{0,6}(?:改成|换成|那一段)'
+    r'|剩下的(?:(?:动作|舞步|步数|节目)(?:改成|换成)|(?:改成|换成)(?:往|向|挥手|握手|跳舞))'
+    r'|(?:先停一下|现在停下).{0,12}(?:再跳|再走|别跳|别走)'
+    r'|先停一下.{0,12}等我说继续|(?:接着|继续)(?:演|跳|走|做)完刚才那段'
+    r'|^(?:请|你|先)*(?:暂停(?:一下)?(?:动作|舞蹈|表演)?|停一下|恢复动作|接着跳|接着走)[。！! ]*$'
+)
 
 
 def physical_action(value):
@@ -163,10 +175,21 @@ def requests_motion(call):
     return name in MOTION_TOOLS
 
 
-def check_action_coverage(key, row, assertion, issue, call_dim):
+def check_action_coverage(key, row, assertion, issue, call_dim, *, prior_motion=False, conditions=()):
     selected = row['考察维度']
     observed = '动作交互' in selected
     calls = [c['name'] for c in assertion.get('tools', []) if requests_motion(c)]
+    if call_dim == '工具调用':
+        interrupted = MOTION_CONTROLS.intersection(calls)
+        if interrupted:
+            issue('SCO05', key, '逐轮录制不能要求暂停或恢复正在执行的动作。', sorted(interrupted))
+        elif calls or observed or prior_motion:
+            points = row.get('动作交互考点')
+            for fragment in [row['对话文本'], *conditions, *(points if strings(points) else [])]:
+                if text(fragment) and (MID_ACTION.search(fragment) or
+                                       (prior_motion and UNFINISHED.search(fragment))):
+                    issue('SCO05', key, '上轮动作已结束。改为本轮可独立完成的动作。', fragment)
+                    break
     if observed and (call_dim not in selected or not calls):
         issue('SCO05', key, f'动作交互缺少对应动作请求。补选{call_dim}，写明本轮动作工具、参数和断言。')
     elif calls and not observed:
@@ -752,10 +775,18 @@ def run(bundle, rows, facts, semantic, valid, issue, issues, office_objects):
             issue('TOL01','','目录条目或入口无效',name)
         else:
             entries[spec['entry']].append(name)
+    motion_sessions = set()
+    dictionary = bundle.get('rule_dictionary')
+    if not isinstance(dictionary, dict):
+        dictionary = {}
     for key,r in rows.items():
         a=amap.get(key,{})
         check_points(key,r,issue,v4=v4)
-        check_action_coverage(key,r,a,issue,call_dim)
+        session = str(r['Session'])
+        check_action_coverage(key, r, a, issue, call_dim, prior_motion=session in motion_sessions,
+                              conditions=(dictionary.get('*'), dictionary.get(key)))
+        if '动作交互' in r['考察维度']:
+            motion_sessions.add(session)
         check_labels(key,r,a,tools,issue,call_dim)
         if v4:
             check_perception(key, r, a, office_objects, reviews.get(key), issue)
@@ -821,8 +852,11 @@ def run(bundle, rows, facts, semantic, valid, issue, issues, office_objects):
     requested=set(entries['voice']+entries['builtin'])
     if v4:
         requested.difference_update(('set_output_light','identify_visible_people'))
+    has_catalog = bool(requested)
+    if v4:
+        requested.difference_update(MOTION_CONTROLS)
     if req.get('cover_all_voice_tools'):
-        if not requested:
+        if not has_catalog:
             issue('TOL01','','要求全覆盖但缺少语音工具清单')
         for name in sorted(requested-set(tools_used)):
             issue('TOL01','','缺少语音或内置工具覆盖',name)
