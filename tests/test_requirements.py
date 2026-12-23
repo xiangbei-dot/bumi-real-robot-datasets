@@ -15,10 +15,10 @@ def short_memory():
     b['rows'][1].update(Session='1', Turn=2)
     b['rule_dictionary'] = {'1/2':'沿用 1/1 的合成代号。'}
     for n, r in enumerate(b['rows'], 1):
-        r['考察维度'].append('记忆管理')
-        r['记忆管理考点'] = ['本轮记下代号为云杉。' if n == 1 else '沿用 1/1 的上下文，代号为云杉。']
         m = dict(owner=r['预期说话人'], fact='tag', kind='short_write' if n == 1 else 'short_read')
         if n == 2:
+            r['考察维度'].append('记忆管理')
+            r['记忆管理考点'] = ['沿用 1/1 的上下文，代号为云杉。']
             m['source'] = '1/1'
         b['assertions'][f'1/{n}'] = dict(memory=[m])
     return b

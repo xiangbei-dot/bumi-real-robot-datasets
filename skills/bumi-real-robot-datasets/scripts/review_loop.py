@@ -610,14 +610,18 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         if not isinstance(memories, list) or not isinstance(calls, list):issue('SCO01', identity, 'memory/tools须为数组');continue
         if is_v2(bundle):
             if bundle['schema_version'] == 4:
-                bindings = {'记忆管理': bool(memories),
+                observable = any(isinstance(m,dict) and m.get('kind') in quality.OBSERVABLE_MEMORY for m in memories)
+                bindings = {'记忆管理': observable,
                             '工具调用': bool(calls or assertion.get('forbidden_tools'))}
             else:
                 dim = '调用管理' if bundle['schema_version'] == 3 else '工具调用'
                 bindings = {dim: bool(memories or calls or assertion.get('forbidden_tools'))}
             for dim, present in bindings.items():
                 if dim in row['考察维度'] and not present:
-                    issue('SCO01',identity,dim+'缺少对应的结构化断言',pending=True)
+                    if dim=='记忆管理' and memories:
+                        issue('SCO02',identity,'只告知或更正时不选记忆管理，考点填 N/A')
+                    else:
+                        issue('SCO01',identity,dim+'缺少对应的结构化断言',pending=True)
                 if present and dim not in row['考察维度']:
                     issue('SCO02',identity,'存在对应断言，须选择'+dim+'并填写考点')
         if bundle['schema_version'] != 4 and memories and row['一级场景'] != req.get('memory_scenario', '个性化记忆'):
@@ -631,7 +635,8 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                 continue
             if not owner or not fact:issue('MEM01', identity, '记忆须指定主体与事实ID')
             if kind != 'isolation' and owner != row['预期说话人']:issue('MEM01', identity, '记忆主体与当前说话人不符')
-            if kind not in ('isolation','long_missing'):positive.add(identity)
+            if kind in ('short_read','long_read') or (bundle['schema_version']!=4 and kind not in ('isolation','long_missing')):
+                positive.add(identity)
             if kind not in ('long_read', 'short_read'):continue
             source = memory.get('source')
             if source == 'preload':

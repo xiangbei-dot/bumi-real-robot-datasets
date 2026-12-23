@@ -39,9 +39,9 @@ rows 数组顺序即显示顺序，考点数组不带序号，展示时再编号
 
 | kind | 所需字段 |
 |---|---|
-| short_write / short_read | 读取的 source 指同人同 Session 最近告知。 |
-| long_write / long_update | text 写新事实。新增须原先不存在，更正须有实际变化。 |
-| long_read | source 填 preload 或最近有效写入的编号。之后又提及可填 last_mention 指最后提及的编号。 |
+| short_write / short_read | short_write 只标来源。short_read 的 source 指同人同 Session 最近告知轮。 |
+| long_write / long_update | 只标来源，text 填新增或更正后的事实。新增须原先不存在，更正须有实际变化。 |
+| long_read | source 填 preload 或最近告知或更正的轮次。之后再提及时，last_mention 填最后提及的轮次。 |
 | long_missing | target 写未知事实，使用独立 fact，未告知省略 source。 |
 | isolation | owner 为受保护的其他人，fact 必须存在。 |
 

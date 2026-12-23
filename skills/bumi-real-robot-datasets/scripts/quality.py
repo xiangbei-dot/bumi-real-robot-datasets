@@ -14,6 +14,8 @@ FUNCTION = re.compile(r'(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_]*(?![A-Za-z0-9_])')
 CATEGORIES = ('内容', '隐私', '权限', '物理')
 BRANCHES = ('正常','缺失','歧义','失败','拒绝','纠正','删除','隔离','中断')
 MUTATIONS = ('long_write','long_update','long_delete')
+RECALL = ('short_read','long_read','long_missing')
+OBSERVABLE_MEMORY = RECALL + ('isolation',)
 ID_FIELDS = {'reminder_id','expected_revision','checkpoint_id','request_id'}
 
 
@@ -355,11 +357,13 @@ def check_bindings(key, idx, call, spec, a_map, tools, order, issue):
             bad('来源字段未在真实工具返回契约中声明')
 
 
-def memory_trace(rows, assertions, facts, req, issue):
+def memory_trace(rows, assertions, facts, req, issue, *, current=True):
     active={(f['owner'],k):('preload',True,f['text']) for k,f in facts.items()}
     pending={}
     trace=[]
     short={}
+    untested=set()
+    last_read={}
     window=req.get('short_term_window')
     positions={key:i for i,key in enumerate(rows)}
     for key,r in rows.items():
@@ -374,10 +378,15 @@ def memory_trace(rows, assertions, facts, req, issue):
                 issue('MEM03',key,msg,dict(log))
             if kind in ('short_write','short_read'):
                 ident=(str(r['Session']),pair)
+                log['latest']=short.get(ident)
                 if kind=='short_write':
                     short[ident]=key
-                elif short.get(ident)!=m.get('source'):
+                    if current:
+                        untested.add((key,pair))
+                elif not short.get(ident) or short[ident]!=m.get('source') or short[ident]==key:
                     fail('短期读取须引用同一 Session 中最近一次告知')
+                else:
+                    untested.discard((short[ident],pair))
                 continue
             if kind=='isolation':
                 if not live or owner==r['预期说话人']:
@@ -412,9 +421,16 @@ def memory_trace(rows, assertions, facts, req, issue):
             if m.get('source')!=src:
                 fail('需引用最近变更，不能跳回预置或更早版本')
                 continue
-            if src is None or (src=='preload' and 'last_mention' not in m):
+            ident=(str(r['Session']),pair)
+            previous=last_read.get(ident)
+            if current and kind=='long_read':
+                last_read[ident]=key
+            if src is None or (src=='preload' and 'last_mention' not in m and not previous):
                 continue
             start=m.get('last_mention',src)
+            if (previous and text(start) and (start=='preload' or start in positions)
+                    and positions[previous]>positions.get(start,-1) and positions[previous]>=positions.get(src,-1)):
+                start=previous
             if (not text(start) or start not in positions
                     or not positions.get(src,-1) <= positions[start] < positions[key]):
                 fail('最后提及须在告知至本次回查之前')
@@ -426,6 +442,8 @@ def memory_trace(rows, assertions, facts, req, issue):
                 issue('MEM02',key,'最近提及后间隔不足，或实际窗口和隔离方案未确认',log)
             else:
                 pending.pop(pair,None)
+    for key,pair in sorted(untested,key=lambda x:positions[x[0]]):
+        issue('MEM03',key,'短期事实未在后续轮回查。仅作背景时移出记忆断言',pair)
     for pair,key in pending.items():
         issue('MEM03',key,'长期变更未完成有效回查',pair)
     return trace
@@ -509,6 +527,8 @@ def difficulty(a, *, key=None, legacy=False):
 def _path_count(a, ordered, legacy):
     calls=a.get('tools',[])
     mem=a.get('memory',[])
+    if not legacy:
+        mem=[m for m in mem if m.get('kind') in OBSERVABLE_MEMORY]
     params=0
     step_order=0
     for c in calls:
@@ -525,11 +545,11 @@ def _path_count(a, ordered, legacy):
                     params+=sum(len(v) if isinstance(v,dict) else 1 for v in step.values())
     parts={'调用':len(calls),'参数':params,'计划顺序':step_order,
            '顺序':int(ordered),'禁调':int(bool(a.get('forbidden_tools'))),
-           '检索':int(any(m.get('kind') in ('short_read','long_read','long_missing') for m in mem)),
+           '检索':int(any(m.get('kind') in (RECALL if legacy else ('long_read','long_missing')) for m in mem)),
            '事实':len({(m.get('owner'),m.get('fact')) for m in mem}),
            '变更':sum(m.get('kind') in MUTATIONS+('short_write',) for m in mem),
            '隔离':int(any(m.get('kind')=='isolation' for m in mem)),
-           '身份':int(any(m.get('kind')=='isolation' for m in mem) or a.get('verify_identity') is True)}
+           '身份':int(any(m.get('kind')=='isolation' for m in mem) or ((legacy or bool(mem)) and a.get('verify_identity') is True))}
     total=sum(parts.values())
     return {'parts':parts,'total':total,'expected':'困难' if total>=3 else '简单'}
 
@@ -588,17 +608,32 @@ def check_dictionary(notes, rows, assertions, issue):
 
 
 def check_memory_points(key, pts, memory, issue):
-    # Distinguish recall from the history window even in mixed-source turns.
     short = Counter(m.get('source') for m in memory if m.get('kind') == 'short_read')
-    long_reads = sum(m.get('kind') == 'long_read' for m in memory)
-    retrieval = [p for p in pts if '记忆检索返回' in p]
-    if len(retrieval) < long_reads:
-        issue('MEM01', key, '长期召回须逐项写“记忆检索返回…”及完整事实')
-    for source, count in short.items():
-        cited = sum(mentions_source(p, source) for p in pts
-                    if p not in retrieval and not re.search(r'(?<!无需)(?<!不用)(?<!不必)(?:重新|单独|再|长期库)检索', p))
-        if text(source) and cited < count:
-            issue('MEM01', key, f'短期回查逐项写“沿用 {source} 的上下文”及事实，不要求独立检索')
+    long_reads = sum(m.get('kind') in ('long_read','long_missing') for m in memory)
+    isolation = sum(m.get('kind')=='isolation' for m in memory)
+    isolated = 0
+    cited = Counter()
+    retrieved = 0
+    invalid = []
+    for raw in pts:
+        p = raw.strip()
+        match = re.match(r'^沿用\s*(\d+/\d+)\s*的上下文[，,：:]\s*', p)
+        if re.search(r'(?:写入|入库|存储|更新)(?:成功|日志|回执)|已写入记忆|记住了.{0,6}(?:通过|证明|成功)'
+                     r'|(?:确认|是否|有没有|检查|验证|核对).{0,16}(?:写入|入库|存入|记下|记住|记忆.{0,5}更新)', p):
+            invalid.append(p)
+        elif match and normalize(p[match.end():]) and not re.search(
+                r'(?<!无需)(?<!不用)(?<!不必)(?:重新|单独|再|长期库)检索', p):
+            cited[match[1]] += 1
+        elif p.startswith('记忆检索返回') and normalize(p.removeprefix('记忆检索返回')):
+            retrieved += 1
+        elif isolation and re.search(r'隔离|泄露|他人|越权|跨人|不得返回|未返回|不返回|不含|未检出|无权', p):
+            isolated += 1
+        else:
+            invalid.append(p)
+    if invalid or cited != short or retrieved != long_reads or isolated < isolation:
+        sources = '，短期来源为'+'、'.join(map(str,short)) if short else ''
+        issue('MEM01', key, '每条记忆考点须对应可核验的回查或隔离要求'+sources,
+              dict(短期来源=dict(cited),长期应有=long_reads,长期实有=retrieved,隔离应有=isolation,隔离实有=isolated,无效考点=invalid))
 
 
 def check_turn_review(key, row, review, issue):
@@ -791,7 +826,7 @@ def run(bundle, rows, facts, semantic, valid, issue, issues, office_objects):
             issue('TOL01','','要求全覆盖但缺少语音工具清单')
         for name in sorted(requested-set(tools_used)):
             issue('TOL01','','缺少语音或内置工具覆盖',name)
-    trace=memory_trace(rows,amap,facts,req,issue)
+    trace=memory_trace(rows,amap,facts,req,issue,current=v4)
     groups=[
         ('话术与结构',set(rows),('STR01','CAT01','SCO01','SCO02','SCO04','SCO06','DIF01')),
         ('调用映射',{k for k,r in rows.items() if {call_dim,'动作交互'}.intersection(r['考察维度'])
@@ -852,7 +887,7 @@ def markdown(report):
     lines+=['','### 难度依据','']
     for key,v in audit['difficulty'].items():
         lines.append(f"- {key}　{v['expected']}　{v['total']}项　"+'、'.join(f'{k} × {n}' for k,n in v['parts'].items() if n))
-    lines+=['','### 记忆变更与验证','']
+    lines+=['','### 记忆来源与回查','']
     for m in audit['memory']:
         lines.append(f"- {m['turn']}　{m['owner']} / {m['fact']}　{m['kind']}　最近来源 {m['latest'] or '无'}"+
                      (f"　间隔 {m['gap']}，要求 {m['required']}" if 'gap' in m else ''))
