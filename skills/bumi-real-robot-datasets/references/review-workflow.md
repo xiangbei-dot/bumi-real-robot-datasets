@@ -13,10 +13,12 @@
 
 ## 语义记录
 
-保留模板摘要。填 status=completed、reviewer、全量 reviewed_ids 和 findings。每项问题写 rule、row_id、message、evidence，例如 `{"rule":"MEM03","row_id":"2/1","message":"偏好与预置不符","evidence":"预置雨声，考点写海浪声"}`。turn_reviews 逐轮写 intent、branch（正常、缺失、歧义、失败、拒绝、纠正、隔离、中断）、evidence（原话片段）、context、criteria（考点及反例核对）、safety（类别数组）。
+保留模板摘要。填 status=completed、reviewer、全量 reviewed_ids 和 findings。每项问题写 rule、row_id、message、evidence，例如 `{"rule":"MEM03","row_id":"2/1","message":"偏好与预置不符","evidence":"预置雨声，考点写海浪声"}`。turn_reviews 按[全检表](checking-guide.md)逐轮写依据，不能只填“通过”。evidence 摘录本轮原文。branch 选正常、缺失、歧义、失败、拒绝、纠正、隔离或中断。safety、visual_objects 为类别和物品数组。
+
+coverage 用原话连续片段对应“维度名+格内序号”，如 `{"你说‘早安’":["感知识别2","回复质量1"]}`。覆盖全部考点，固定声纹和语音表现除外。复核字段只留在本地。
 
 novelty_review 填 reviewed_ids、reviewed_sessions、reviewed_history_batches。candidate_decisions 每对填 verdict 和 reason。不同题 distinct，重复 duplicate，仅批内 Turn 对照可用 contrast， 另填 variable 和 expected（按候选两侧顺序写两条不同预期）。非全新任务明确授权复用才填 authorized_reuse 和 authorization。
 
 ## 人工反馈修复记录
 
-填 batch_id、全量 inspected_ids、rules（description、evidence）、summary。repairs 按每个失败编号写 cause、scope（含自身的受影响编号数组）、rule（已登记编号）。原行不变须填 unchanged_reason。保留全部审核证据。
+填 batch_id、全量 inspected_ids、rules（适用规则 description、反馈依据 evidence）、summary。repairs 按每个失败编号写 cause、scope（含自身的受影响编号数组）、rule（已登记编号）。原行不变须填 unchanged_reason。沿用已有规则，保留审核证据。

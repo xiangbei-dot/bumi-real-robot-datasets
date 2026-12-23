@@ -165,7 +165,11 @@ def semantic_template(bundle, batch_rules=None):
         result['turn_reviews']={row_id(r):dict(intent='',branch='',evidence='',context='',criteria='',safety=[])
                                 for r in bundle['rows'] if valid_identity(r)}
     if bundle.get('schema_version') == 4:
+        rows_by_key = {row_id(r): r for r in bundle['rows'] if valid_identity(r)}
         for key, review in result['turn_reviews'].items():
+            review.update(coverage={},contrast='',conditions='',counterexample='')
+            if '回复质量' in rows_by_key[key].get('考察维度',[]):
+                review['core']=''
             if 'visual_truth' in bundle.get('assertions',{}).get(key,{}):
                 review['visual_objects']=[]
     novelty = novelty_report(bundle)
@@ -764,6 +768,14 @@ def load_run(run):
     return state, bundle
 
 
+def repair_snapshot(bundle, key, row):
+    result = {'row':row, 'assertion':bundle.get('assertions',{}).get(key,{})}
+    if bundle.get('schema_version') == 4 and 'rule_dictionary' in bundle:
+        notes = bundle['rule_dictionary']
+        result['dictionary'] = {k:notes[k] for k in ('*',key) if k in notes}
+    return result
+
+
 def review_context(bundle, identity):
     """The exact context both invalidation and human review use."""
     cases = {}
@@ -779,6 +791,10 @@ def review_context(bundle, identity):
         deps.add(sid);pending.extend(case_graph[sid] - deps)
     contexts = [r for sid in sorted(deps) for r in cases.get(sid, [])]
     global_context=copy.deepcopy({k:v for k,v in bundle.items() if k not in ('rows','assertions')})
+    notes = global_context.get('rule_dictionary')
+    if isinstance(notes,dict):
+        local = {row_id(r) for r in contexts} | {'*'}
+        global_context['rule_dictionary'] = {k:v for k,v in notes.items() if k in local}
     if isinstance(global_context.get('novelty'),dict):
         history=global_context['novelty'].get('history')
         if isinstance(history,list):
@@ -795,11 +811,17 @@ def fingerprints(bundle):
     return {identity:digest(review_context(bundle,identity)) for identity in row_ids(bundle)}
 
 
+def check_structure(report):
+    for problem in report['issues']:
+        if problem['rule'] == 'STR01':
+            raise LoopError('请先修正基本结构与编号。' + str(problem.get('row_id','')) + ' ' + problem['message'])
+
+
 def init_run(run, bundle):
     run = Path(run)
     if run.exists():raise LoopError('运行目录已存在，不覆盖数据或审核证据；请选择新的运行目录')
     report = check_bundle(bundle)
-    if any(x['rule'] == 'STR01' for x in report['issues']):raise LoopError('请先修正基本结构与编号')
+    check_structure(report)
     run.mkdir(parents=True)
     state = {'version':1,'dataset_hash':digest(bundle),'stage':'checking','batches':[], 'reviews':{},
              'ever_seen':[], 'regression':[], 'batch_rules':[], 'pending_batch':None,
@@ -964,7 +986,9 @@ def sample_run(run, semantic):
                 source=state['reviews'][key]['batch_id']
                 resolution=read_json(run/'resolutions'/f'{source}.json')
                 rec=resolution.get('repairs',{}).get(key,{})
-                current={'row':mapping[key],'assertion':bundle.get('assertions',{}).get(key,{})}
+                current=repair_snapshot(bundle,key,mapping[key])
+                if not any('dictionary' in rec.get(side,{}) for side in ('before','after')):
+                    current.pop('dictionary', None)  # Compare historical snapshots on recorded fields.
                 if not rec or (current==rec['before'] and not quality.text(rec.get('unchanged_reason'))):
                     raise LoopError('修订已撤回或缺少修订依据，不能提交复核：'+key)
         regression=failed[:size]
@@ -1066,16 +1090,16 @@ def revise_run(run, bundle, resolution=None):
         if old['schema_version'] in (3,4) and (not isinstance(bundle,dict) or bundle.get('schema_version')!=old['schema_version']):
             raise LoopError('不能通过降级格式绕过检查')
         report=check_bundle(bundle)
-        if any(x['rule']=='STR01' for x in report['issues']):raise LoopError('修订的基本结构无效')
+        check_structure(report)
         if state['ever_seen'] and not set(row_ids(old))<=set(row_ids(bundle)):raise LoopError('不得静默删除／重编号已进入人工审核的条目')
         if state['stage']=='needs_revision':
             if (not isinstance(resolution,dict) or resolution.get('batch_id')!=state['batches'][-1]
                     or len(resolution.get('inspected_ids',[]))!=len(row_ids(bundle))
                     or set(resolution['inspected_ids'])!=set(row_ids(bundle))
                     or not resolution.get('summary') or not isinstance(resolution.get('rules'),list) or not resolution['rules']):
-                raise LoopError('须记录上批反馈、全量同类排查范围、修复摘要及本批新增规则')
+                raise LoopError('须记录上批反馈、全量同类排查范围、修复摘要及适用规则')
             if any(not isinstance(r,dict) or not r.get('description') or not r.get('evidence') for r in resolution['rules']):
-                raise LoopError('新增检查规则须有描述及人工反馈依据')
+                raise LoopError('适用规则须有描述及人工反馈依据')
             if old['schema_version'] in (3,4):
                 repairs=resolution.get('repairs')
                 latest=read_json(run/'feedback'/f"{state['batches'][-1]}.json")
@@ -1092,8 +1116,8 @@ def revise_run(run, bundle, resolution=None):
                             or not quality.strings(rec.get('scope')) or key not in rec['scope']
                             or set(rec['scope'])-set(row_ids(bundle))):
                         raise LoopError('修复须有原因、规则编号和受影响轮次：'+key)
-                    before,after=[{'row':next(r for r in b['rows'] if row_id(r)==key),
-                                   'assertion':b.get('assertions',{}).get(key,{})} for b in (old,bundle)]
+                    before,after=[repair_snapshot(b,key,next(r for r in b['rows'] if row_id(r)==key))
+                                  for b in (old,bundle)]
                     if before==after and not quality.text(rec.get('unchanged_reason')):
                         raise LoopError('未见本轮修订，须说明保留原因并交人工复核：'+key)
                     rec.update(original_feedback=note,before=before,after=after)

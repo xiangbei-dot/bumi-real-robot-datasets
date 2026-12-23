@@ -5,7 +5,7 @@ description: 构建、检查或修订 Bumi 真机语音评测数据集。按 Tur
 
 # Bumi 真机评测数据集 · V0
 
-只设计和核验题目。不操作机器人，不给实测结果打分，不诊断故障。
+只设计、核验和交付数据集。不操作机器人，不计分，不诊断故障。
 
 ## 01 确定任务
 
@@ -19,8 +19,8 @@ description: 构建、检查或修订 Bumi 真机语音评测数据集。按 Tur
 |---|---|---|
 | 02 [数据规范](references/dataset-rules.md) | 排 Session，按 Turn 定场景、维度和难度 | 覆盖计划 |
 | 03 [话术](references/generation-brief.md) | 独立构思，明确人物、前提与上下文 | 话术与规则字典 |
-| 04 [考点](references/judge-rules.md) | 从原话拆出可独立核对的要求 | 六维考点 |
-| 05 [全检](references/checking-guide.md) | 运行检查器，逐轮读原文、查重、验证反例 | 问题和覆盖报告 |
+| 04 [考点](references/judge-rules.md) | 按需求选择维度，逐条写考点 | 六维考点 |
+| 05 [全检](references/checking-guide.md) | 程序检查、逐轮复核、查重与反例验证 | 问题和覆盖报告 |
 | 06 [抽检与交付](references/feedback-learning.md) | 收集意见，修复全部同类问题，复检 | 定稿与修订记录 |
 
 内部文件按[数据格式](references/bundle-format.md)准备，按[操作说明](references/review-workflow.md)运行。全检有阻断项不抽检、不定稿。生成与复核共用[经验库](references/learned-rules.json)。

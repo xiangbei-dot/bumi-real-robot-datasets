@@ -16,6 +16,7 @@
     "回复质量考点": ["【事实准确性·核心】答出剩四个。"],
     "语音表现考点": ["人工评分"], "动作交互考点": "N/A"
   }],
+  "rule_dictionary": {"*":"使用已登记的合成身份。"},
   "tool_catalog": {"tools": {}}, "memory_preload": [], "assertions": {},
   "novelty": {"mode":"new","history_scope":"first_batch","scope_note":"独立合成示例","history":[]}
 }
@@ -24,6 +25,8 @@
 rows 数组顺序即显示顺序，考点数组不带序号，展示时再编号。语音表现考点映射为“语音表现”。真实批次按实际情况填 synthetic。
 
 ## 配置
+
+- rule_dictionary 按“Session/Turn”保存字典条件文本，共用项用 *。同轮多条分行合并，组或范围逐轮展开，保留原编号。记忆回查、视觉和互斥路径逐轮关联，短期注明来源编号。修订旧批时从实际字典补入，不改历史快照。
 
 - requirements 按目标填 target_rounds、target_sessions，可同时指定。可选 round_tolerance、member_speaker、visitor_label、seed。抽样用 sample_size 或 sample_ratio（0 到 1，不含 0）。
 - 按需设 dimension_targets、dimension_tolerance、max_dimension_spread、memory_tool_ratio、cover_all_voice_tools。tool_catalog 有工具时填 source、version 和按名称索引的 tools，每项含 entry、parameters。
