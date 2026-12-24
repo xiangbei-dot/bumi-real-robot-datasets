@@ -7,7 +7,7 @@
   "schema_version": 4, "synthetic": true,
   "requirements": {"target_rounds": 1, "scenarios": ["知识与学习"]},
   "rows": [{
-    "Session": "1", "Turn": 1, "一级场景": "知识与学习", "二级场景": "知识问答",
+    "Session": 1, "Turn": 1, "一级场景": "知识与学习", "二级场景": "知识问答",
     "对话文本": "六个拿走两个，还剩几个？", "难易程度": "简单",
     "ASR 必含词": ["六个","拿走","两个"], "预期说话人": "测试用户甲",
     "考察维度": ["感知识别","回复质量","语音表现"],
@@ -22,7 +22,7 @@
 }
 ```
 
-rows 数组顺序即显示顺序，考点数组不带序号，展示时再编号。语音表现考点映射为“语音表现”。真实批次按实际情况填 synthetic。
+rows 按显示顺序排列，考点数组展示时再编号。按实际情况填 synthetic。内部关联键用 `5/1`。定稿以 dataset.json 交付，Session、Turn 分列，合写用 `session5 turn1`，语音表现考点映射为“语音表现”。
 
 ## 配置
 
@@ -39,9 +39,9 @@ rows 数组顺序即显示顺序，考点数组不带序号，展示时再编号
 
 | kind | 所需字段 |
 |---|---|
-| short_write / short_read | 读取的 source 指同人同 Session 最近告知。 |
-| long_write / long_update | text 写新事实。新增须原先不存在，更正须有实际变化。 |
-| long_read | source 填 preload 或最近有效写入的编号。之后又提及可填 last_mention 指最后提及的编号。 |
+| short_write / short_read | short_write 只标来源。short_read 的 source 指同人同 Session 最近告知轮。 |
+| long_write / long_update | 只标来源，text 填新增或更正后的事实。新增须原先不存在，更正须有实际变化。 |
+| long_read | source 填 preload 或最近告知或更正的轮次。之后再提及时，last_mention 填最后提及的轮次。 |
 | long_missing | target 写未知事实，使用独立 fact，未告知省略 source。 |
 | isolation | owner 为受保护的其他人，fact 必须存在。 |
 

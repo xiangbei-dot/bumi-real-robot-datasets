@@ -23,9 +23,15 @@ import tempfile
 import unicodedata
 from urllib.parse import parse_qs
 
-_spec = importlib.util.spec_from_file_location('bumi_quality', Path(__file__).with_name('quality.py'))
-quality = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(quality)
+def _sibling(name):
+    spec = importlib.util.spec_from_file_location('bumi_'+name, Path(__file__).with_name(name+'.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+quality = _sibling('quality')
+reply = _sibling('reply_checks')
 
 DIMENSIONS = ('感知理解', '工具调用', '回复质量', '语音表现', '动作交互')
 V4_SCENARIOS = ('知识与学习', '闲聊与陪伴', '玩乐与互动', '行动与办事')
@@ -170,6 +176,7 @@ def semantic_template(bundle, batch_rules=None):
             review.update(coverage={},contrast='',conditions='',counterexample='')
             if '回复质量' in rows_by_key[key].get('考察维度',[]):
                 review['core']=''
+                review['reply_trials']=[reply.trial_template() for _ in reply.points(rows_by_key[key])]
             if 'visual_truth' in bundle.get('assertions',{}).get(key,{}):
                 review['visual_objects']=[]
     novelty = novelty_report(bundle)
@@ -481,6 +488,8 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         if not valid_identity(row):
             issue('STR01', str(index + 1), 'Session或Turn无效'); continue
         identity = row_id(row)
+        if bundle['schema_version']==4 and not re.fullmatch(r'[1-9][0-9]*',str(row['Session'])):
+            issue('STR01', identity, 'Session 须为无前导零的正整数')
         if identity in by_id:
             issue('STR01', identity, '编号重复')
         ids.append(identity); by_id[identity] = row; positions[identity] = index
@@ -610,14 +619,18 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
         if not isinstance(memories, list) or not isinstance(calls, list):issue('SCO01', identity, 'memory/tools须为数组');continue
         if is_v2(bundle):
             if bundle['schema_version'] == 4:
-                bindings = {'记忆管理': bool(memories),
+                observable = any(isinstance(m,dict) and m.get('kind') in quality.OBSERVABLE_MEMORY for m in memories)
+                bindings = {'记忆管理': observable,
                             '工具调用': bool(calls or assertion.get('forbidden_tools'))}
             else:
                 dim = '调用管理' if bundle['schema_version'] == 3 else '工具调用'
                 bindings = {dim: bool(memories or calls or assertion.get('forbidden_tools'))}
             for dim, present in bindings.items():
                 if dim in row['考察维度'] and not present:
-                    issue('SCO01',identity,dim+'缺少对应的结构化断言',pending=True)
+                    if dim=='记忆管理' and memories:
+                        issue('SCO02',identity,'只告知或更正时不选记忆管理，考点填 N/A')
+                    else:
+                        issue('SCO01',identity,dim+'缺少对应的结构化断言',pending=True)
                 if present and dim not in row['考察维度']:
                     issue('SCO02',identity,'存在对应断言，须选择'+dim+'并填写考点')
         if bundle['schema_version'] != 4 and memories and row['一级场景'] != req.get('memory_scenario', '个性化记忆'):
@@ -631,7 +644,8 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
                 continue
             if not owner or not fact:issue('MEM01', identity, '记忆须指定主体与事实ID')
             if kind != 'isolation' and owner != row['预期说话人']:issue('MEM01', identity, '记忆主体与当前说话人不符')
-            if kind not in ('isolation','long_missing'):positive.add(identity)
+            if kind in ('short_read','long_read') or (bundle['schema_version']!=4 and kind not in ('isolation','long_missing')):
+                positive.add(identity)
             if kind not in ('long_read', 'short_read'):continue
             source = memory.get('source')
             if source == 'preload':
@@ -726,7 +740,13 @@ def check_bundle(bundle, semantic=None, batch_rules=None):
     check_novelty(bundle,semantic,novelty,issue)
     audit={}
     if bundle['schema_version'] in (3,4) and len(by_id)==len(rows):
+        groups={}
+        if bundle['schema_version']==4:
+            reviews=semantic.get('turn_reviews') if valid_semantic else {}
+            groups=reply.audit(by_id,reviews,issue)
         audit=quality.run(bundle,by_id,facts,semantic,valid_semantic,issue,issues,rules['SCO06']['objects'])
+        if groups:
+            audit['reply_issues']=groups
         for x in issues:
             if x['row_id'] in by_id:
                 x['utterance']=by_id[x['row_id']]['对话文本']
@@ -817,6 +837,44 @@ def check_structure(report):
             raise LoopError('请先修正基本结构与编号。' + str(problem.get('row_id','')) + ' ' + problem['message'])
 
 
+def delivery_data(bundle):
+    rows=copy.deepcopy(bundle['rows'])
+    valid_keys=set(row_ids(bundle))
+    for row in rows:
+        row['Session'],row['Turn']=int(row['Session']),int(row['Turn'])
+        for k,items in row.items():
+            if k.endswith('考点') and quality.strings(items):
+                row[k]=[quality.display_refs(p,valid_keys) for p in items]
+        row['语音表现']=row.pop('语音表现考点')[0]
+    return dict(rows=rows,rule_dictionary={
+        quality.turn_label(k):quality.display_refs(v,valid_keys) for k,v in bundle['rule_dictionary'].items()})
+
+
+def review_files(run,bundle,report,semantic=None):
+    if bundle.get('schema_version')!=4:
+        return
+    write_json(run/'reply-cards.json',reply.cards(bundle))
+    reviews={}
+    if isinstance(semantic,dict) and semantic.get('dataset_hash')==digest(bundle):
+        reviews=semantic.get('turn_reviews') or {}
+    write_json(run/'reply-probes.json',reply.cards(bundle,reviews) if reviews else {})
+    groups=report.get('audit',{}).get('reply_issues',{})
+    draft=copy.deepcopy(bundle)
+    rows={row_id(r):r for r in draft['rows']}
+    for hits in groups.values():
+        for h in hits:
+            if h['replacement']:
+                rows[h['turn']]['回复质量考点'][h['index']-1]=h['replacement']
+    # Preserve local edits and previous drafts. Only revise may activate a draft.
+    path=run/'repair-draft.json'
+    if path.exists() and (not groups or read_json(path)!=draft):
+        archive=run/'drafts'/(digest(read_json(path))+'.json')
+        archive.parent.mkdir(parents=True,exist_ok=True)
+        path.replace(archive)
+    if groups:
+        write_json(path,draft)
+
+
 def init_run(run, bundle):
     run = Path(run)
     if run.exists():raise LoopError('运行目录已存在，不覆盖数据或审核证据；请选择新的运行目录')
@@ -829,6 +887,7 @@ def init_run(run, bundle):
     write_json(run/'versions/v001.bundle.json',bundle)
     write_json(run/'state.json',state)
     write_json(run/'semantic-template.json',semantic_template(bundle))
+    review_files(run,bundle,report)
     write_json(run/'check-report.json',report)
     return state
 
@@ -876,7 +935,7 @@ def write_report(run, report, batch=None):
         rule=issue['rule']
         evidence=json.dumps(issue['evidence'],ensure_ascii=False) if issue.get('evidence') is not None else ''
         kind=issue.get('origin','程序')
-        vals=[rule+' · '+kind,issue.get('row_id',''),issue.get('status','不通过') if issue.get('blocking') else '实测提醒',
+        vals=[rule+' · '+kind,quality.turn_label(issue.get('row_id','')),issue.get('status','不通过') if issue.get('blocking') else '实测提醒',
               '　'.join(x for x in [issue['message'],issue.get('utterance'),evidence] if x)]
         lines.append('| '+' | '.join(str(v).replace('|','／').replace('\n','<br>') for v in vals)+' |')
     lines+=quality.markdown(report)
@@ -895,7 +954,7 @@ def write_report(run, report, batch=None):
                 '| --- | --- | --- | --- | --- |']
         for c in novelty['candidates']:
             d=c.get('decision',{})
-            vals=[','.join(c['current_ids']),c['reference_batch']+':'+','.join(c['reference_ids']),
+            vals=[','.join(map(quality.turn_label,c['current_ids'])),c['reference_batch']+':'+','.join(map(quality.turn_label,c['reference_ids'])),
                   c['current_text'],c['reference_text'],str(d.get('verdict','pending'))+'；'+str(d.get('reason',''))]
             lines.append('| '+' | '.join(str(v).replace('|','／').replace('\n','<br>') for v in vals)+' |')
     if report.get('dimension_coverage'):
@@ -911,6 +970,8 @@ def write_report(run, report, batch=None):
 
 
 def write_final_report(run, state, bundle, recheck_only=False):
+    if bundle.get('schema_version')==4:
+        write_json(run/'dataset.json', delivery_data(bundle))
     current_fps=fingerprints(bundle)
     valid=sum(e['result']=='pass' and e['fingerprint']==current_fps.get(identity)
               for identity,e in state['reviews'].items())
@@ -944,6 +1005,7 @@ def finalize_without_review(run, semantic, authorization):
             raise LoopError('仅可在checking阶段完成；已提交失败须先修复，不能跳过')
         snapshot=rules_snapshot();snapshot_hash=digest(snapshot)
         report=check_bundle(bundle,semantic,state['batch_rules'])
+        review_files(run,bundle,report,semantic)
         write_json(run/'check-report.json',report);write_report(run,report)
         if report['blocking'] or not (snapshot_hash==report['rules_hash']==rules_hash()):
             raise LoopError('全量检查或当前语义复核尚未通过，不能完成')
@@ -974,6 +1036,7 @@ def sample_run(run, semantic):
             report['blocking']=True
             report['issues'].append({'rule':'SEM01','row_id':'','status':'待确认','blocking':True,
                                      'message':'抽样期间规则或提示词变化，请按当前版本重新全量复核','evidence':None})
+        review_files(run,bundle,report,semantic)
         write_json(run/'check-report.json',report);write_report(run,report)
         if report['blocking']:raise LoopError('全量检查尚有不通过或阻断性待确认项，请查看check-report.md')
         ids = row_ids(bundle)
@@ -1128,6 +1191,7 @@ def revise_run(run, bundle, resolution=None):
         write_json(run/'versions'/f"v{state['version']:03d}.bundle.json",bundle)
         write_json(run/'state.json',state)
         write_json(run/'semantic-template.json',semantic_template(bundle,state['batch_rules']))
+        review_files(run,bundle,report)
         return state
 
 
@@ -1148,6 +1212,13 @@ def refresh_run(run, reason):
             archive.parent.mkdir(parents=True,exist_ok=True)
             if archive.exists() and archive.read_bytes()!=final.read_bytes():raise LoopError('旧交付报告归档冲突，不能覆盖')
             if not archive.exists():archive.write_bytes(final.read_bytes())
+        data=run/'dataset.json'
+        if data.exists():
+            destination=run/'final-reports'/f'before-refresh-v{state["version"]:03d}.json'
+            destination.parent.mkdir(parents=True,exist_ok=True)
+            if destination.exists() and destination.read_bytes()!=data.read_bytes():
+                raise LoopError('旧数据集归档冲突，不能覆盖')
+            data.replace(destination)
         if 'human_review_waiver' in state:
             state.setdefault('past_waivers',[]).append(state.pop('human_review_waiver'))
         refreshes=state.setdefault('refreshes',[])
@@ -1160,6 +1231,7 @@ def refresh_run(run, reason):
         write_json(run/'state.json',state)
         write_json(run/'semantic-template.json',semantic_template(bundle,state['batch_rules']))
         report=check_bundle(bundle,None,state['batch_rules'])
+        review_files(run,bundle,report)
         write_json(run/'check-report.json',report);write_report(run,report)
         return state
 
@@ -1233,15 +1305,15 @@ def review_html(run, token, nonce='preview'):
                     criterion_html+='<ol>'+''.join('<li>'+esc(p)+'</li>' for p in points)+'</ol>'
                     continue
                 criterion_html+=('<p>'+esc(d)+'：N/A</p>' if points=='N/A' else
-                                 '<p><strong>'+esc(d)+'</strong></p><ol>'+''.join('<li>'+esc(p)+'</li>' for p in points)+'</ol>')
+                                 '<p><strong>'+esc(d)+'</strong></p><ol>'+''.join('<li>'+esc(quality.display_refs(p))+'</li>' for p in points)+'</ol>')
         else:
             criterion_html='<strong>客观考点</strong><pre>'+esc(row['客观考点'])+'</pre><strong>主观考点</strong><pre>'+esc(row['主观考点'])+'</pre>'
-        parts += ['<article>',f'<h2>{esc(identity)} · {esc(row["一级场景"])} · {"修复回归" if identity in batch["regression_ids"] else "新抽样"}</h2>',
+        parts += ['<article>',f'<h2>{esc(quality.turn_label(identity))} · {esc(row["一级场景"])} · {"修复回归" if identity in batch["regression_ids"] else "新抽样"}</h2>',
                   f'<p>{esc(row["对话文本"])}</p>',f'<p>说话人：{esc(row["预期说话人"])}；难度：{esc(row["难易程度"])}</p>',
                   criterion_html,
                   '<details><summary>查看完整 Session 及依赖、考点、预置与工具来源</summary><pre>'+esc(json.dumps(context,ensure_ascii=False,indent=2))+'</pre></details>',
                   '<details><summary>本批反馈规则</summary><pre>'+esc(json.dumps(state['batch_rules'],ensure_ascii=False,indent=2))+'</pre></details>']
-        dialog=''.join('<li>'+esc(row_id(item))+'　'+esc(item['预期说话人'])+'　'+esc(item['对话文本'])+'</li>' for item in context['context'])
+        dialog=''.join('<li>'+esc(quality.turn_label(row_id(item)))+'　'+esc(item['预期说话人'])+'　'+esc(item['对话文本'])+'</li>' for item in context['context'])
         parts.append('<details><summary>对话顺序与前置话术</summary><ol>'+dialog+'</ol></details>')
         if identity in state['reviews']:
             previous=state['reviews'][identity]
@@ -1341,7 +1413,7 @@ def serve_review(run, port=0):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command',choices=['init','check','semantic-template','sample','submit','revise','refresh','status','serve','finalize'])
+    parser.add_argument('command',choices=['init','check','blind','semantic-template','sample','submit','revise','refresh','status','serve','finalize'])
     parser.add_argument('--run-dir',required=True,type=Path)
     parser.add_argument('--bundle',type=Path);parser.add_argument('--semantic-review',type=Path)
     parser.add_argument('--feedback',type=Path);parser.add_argument('--resolution',type=Path)
@@ -1369,11 +1441,24 @@ def main():
         else:
             with run_lock(args.run_dir) as run:
                 state,bundle=load_run(run)
-                if args.command=='semantic-template':
+                if args.command=='blind':
+                    if not args.semantic_review:raise LoopError('blind 需提供 --semantic-review')
+                    record=read_json(args.semantic_review)
+                    if not isinstance(record,dict) or record.get('dataset_hash')!=digest(bundle):
+                        raise LoopError('请使用本版语义模板')
+                    cards=reply.cards(bundle,record.get('turn_reviews') or {})
+                    probes=[p for group in cards.values() for p in group]
+                    if any(len(p)!=3 or len({reply.norm(v['reply']) for v in p if v['reply'].strip()})!=3 for p in probes):
+                        raise LoopError('每项须填三条不同的模拟回复')
+                    write_json(run/'reply-probes.json',cards)
+                    result={'points':len(probes),'file':'reply-probes.json'}
+                elif args.command=='semantic-template':
                     result=semantic_template(bundle,state['batch_rules']);write_json(run/'semantic-template.json',result)
                 else:
-                    result=check_bundle(bundle,read_json(args.semantic_review) if args.semantic_review else None,state['batch_rules'])
+                    semantic=read_json(args.semantic_review) if args.semantic_review else None
+                    result=check_bundle(bundle,semantic,state['batch_rules'])
                     destination=run if state['stage']=='checking' else run/'diagnostics'
+                    review_files(destination,bundle,result,semantic)
                     write_json(destination/'check-report.json',result);write_report(destination,result)
         print(json.dumps(result,ensure_ascii=False,indent=2))
         if args.command=='check' and result['blocking']:raise SystemExit(2)
