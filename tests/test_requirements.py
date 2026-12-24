@@ -140,7 +140,7 @@ class RequirementAudit(unittest.TestCase):
         result = loop.check_bundle(b, semantic(b))
         errors = [x for x in result['issues'] if x['rule'] == 'MEM01']
         self.assertEqual(len(errors), 1)
-        self.assertIn('1/1', errors[0]['message'])
+        self.assertIn('session1 turn1', errors[0]['message'])
 
     def test_dictionary_must_point_to_the_same_short_source(self):
         b = short_memory()

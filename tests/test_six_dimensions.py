@@ -102,6 +102,7 @@ class SixDimensions(unittest.TestCase):
 
     def test_perception_and_answer_tags(self):
         b = data()
+        b['rows'][0]['对话文本'] = '合成测试，请给小朋友讲讲二加三的计算过程。'
         select(b, '感知识别', '【声纹识别】说话人为测试用户甲。', '【语音识别】保留“合成测试”。')
         select(b, '回复质量', '【事实准确性·核心】结果为五。', '【意图满意度】给出计算过程。',
                '【表达适配度】用孩子听得懂的词解释。')

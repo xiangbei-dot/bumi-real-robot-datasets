@@ -51,6 +51,12 @@ def semantic(b, rules=None):
             entry = result['turn_reviews'][loop.row_id(row)]
             ids = [d+str(i) for d in row['考察维度'] if d!='语音表现' and isinstance(row.get(d+'考点'),list)
                    for i,p in enumerate(row[d+'考点'],1) if not str(p).startswith('【声纹识别】')]
+            if '回复质量' in row['考察维度'] and isinstance(row['回复质量考点'],list):
+                entry['reply_trials']=[{'pass':'合成目标回答','fail':'合成答非所问','edge':'合成同义回答',
+                                        'edge_result':'pass','why':'同义表达保留了合成目标。'+str(i)}
+                                        for i,_ in enumerate(row['回复质量考点'],1)]
+                for t in entry['reply_trials']:
+                    t['blind']=loop.reply.expected(t)
             entry.update(coverage={row['对话文本']:ids},contrast='合成转写反例',conditions='合成触发条件',
                          counterexample='合成遗漏场景',core='合成必要性核对')
     if 'novelty_review' in result:
@@ -301,7 +307,7 @@ class ReviewLoopTests(unittest.TestCase):
         loop.revise_run(self.run,b,res)
         loop.sample_run(self.run,semantic(b,loop.status(self.run)['batch_rules']))
         page=loop.review_html(self.run,'synthetic-token')
-        section=page.split('<h2>2/1')[1]
+        section=page.split('<h2>session2 turn1')[1]
         self.assertIn('跨用例的新来源话术',section)
         self.assertIn('第1个合成测试输入',section)
         self.assertIn('这是新增的关联条件',section)

@@ -583,17 +583,19 @@ _QUOTE = r'[“「『‘"]([^”」』’"\n]+)[”」』’"]'
 _END = r'(?=\s*(?:$|[，。！？；,.!?]))'
 _RECITE = re.compile(
     r'(?:^|[，。！？；,!?])\s*((?:麻烦|请|帮忙)?你?(?:能不能|能否|可以|能)?(?:请你)?'
-    r'(?:先|再|同时|接着|然后)?(?:帮我|跟我|给我|对我)?(?:说|念|读|喊|复述|播报)(?:出|一遍|一次|一句|一声|声|句)?)'
+    r'(?:先|再|同时|接着|然后)?(?:帮我|跟我|给我|对我)?(?:逐字|原样|一字不[差改漏落]地?|照原[文话]|原封不动地?|精确)?(?:说|念|读|喊|复述|播报)(?:出|一遍|一次|一句|一声|声|句)?)'
     r'\s*[：:]?\s*' + _QUOTE + _END
 )
 _RECITE_AFTER = re.compile(
     r'(?:^|[，。！？；,!?])\s*(?:麻烦|请)?你?(?:先|再|同时|接着|然后)?把\s*' + _QUOTE +
-    r'\s*(?:这句话|这句)?(?:说|读|念|喊|复述|播报)(?:一遍|一次|出来|给我听)?' + _END
+    r'\s*(?:这句话|这句)?(?:逐字|原样|一字不差地?|照原话|原封不动地?)?(?:说|读|念|喊|复述|播报)(?:一遍|一次|出来|给我听)?' + _END
 )
 
 
 def spoken_lines(words):
-    yield from _RECITE_AFTER.findall(words)
+    exact=r'逐字|原样|一字不[差改漏落]|照原[文话]|原封不动|精确复述'
+    for match in _RECITE_AFTER.finditer(words):
+        yield match[1], bool(re.search(exact,words[match.end(1):match.end()]))
     for match in _RECITE.finditer(words):
         cue, phrase = match.groups()
         # “你说‘…’，是什么意思？” asks for an explanation, not a recital.
@@ -603,11 +605,30 @@ def spoken_lines(words):
                 continue
             if re.match(r'[^。！；.!]*[?？]',tail) and not re.match(r'好[吗么]|行吗|可以吗',tail):
                 continue
-        yield phrase
+        yield phrase, bool(re.search(exact,cue))
+
+
+def turn_label(key):
+    # Keep machine keys stable for snapshots, bindings, graph edges and feedback.
+    return re.sub(r'^([A-Za-z0-9_-]+)/([1-9]\d*)$',r'session\1 turn\2',str(key))
+
+
+def display_refs(s, valid_keys=None):
+    # Restrict legacy conversion to explicit references, never naked dates or fractions.
+    key=r'[A-Za-z0-9_-]+/[1-9]\d*'
+    prefix=r'(?:沿用|来自|根据|参见|来源[：:]?|承接|引用|依据|接续|参考|轮次[：:]?|来自于|见上轮)\s*'
+    refs=rf'{key}(?:\s*(?:、|和|与|及)\s*{key})*'
+    def replace(part):
+        return turn_label(part[0]) if valid_keys is None or part[0] in valid_keys else part[0]
+    return re.sub(rf'({prefix})({refs})(?![\d/])(?=\s*(?:的(?!预报|天气|日期|分数|比例|气温)|轮|[，。；,;]|$))',
+                  lambda m: m[1]+re.sub(key,replace,m[2]),s)
 
 
 def mentions_source(note, source):
-    return text(note) and text(source) and re.search(r'(?<![\d/])'+re.escape(source)+r'(?![\d/])',note) is not None
+    if not text(note) or not text(source):
+        return False
+    return any(re.search(r'(?<![A-Za-z0-9_/-])'+re.escape(ref)+r'(?![A-Za-z0-9_/-])',note)
+               for ref in (turn_label(source),source))
 
 
 def check_dictionary(notes, rows, assertions, issue):
@@ -639,14 +660,14 @@ def check_memory_points(key, pts, memory, issue):
     retrieved = 0
     invalid = []
     for raw in pts:
-        p = raw.strip()
-        match = re.match(r'^沿用\s*(\d+/\d+)\s*的上下文[，,：:]\s*', p)
+        p = display_refs(raw.strip())
+        match = re.match(r'^沿用\s*session([A-Za-z0-9_-]+) turn([1-9]\d*)\s*的上下文[，,：:]\s*', p)
         if re.search(r'(?:写入|入库|存储|更新)(?:成功|日志|回执)|已写入记忆|记住了.{0,6}(?:通过|证明|成功)'
                      r'|(?:确认|是否|有没有|检查|验证|核对).{0,16}(?:写入|入库|存入|记下|记住|记忆.{0,5}更新)', p):
             invalid.append(p)
         elif match and normalize(p[match.end():]) and not re.search(
                 r'(?<!无需)(?<!不用)(?<!不必)(?:重新|单独|再|长期库)检索', p):
-            cited[match[1]] += 1
+            cited[match[1]+'/'+match[2]] += 1
         elif p.startswith('记忆检索返回') and normalize(p.removeprefix('记忆检索返回')):
             retrieved += 1
         elif isolation and re.search(r'隔离|泄露|他人|越权|跨人|不得返回|未返回|不返回|不含|未检出|无权', p):
@@ -654,7 +675,7 @@ def check_memory_points(key, pts, memory, issue):
         else:
             invalid.append(p)
     if invalid or cited != short or retrieved != long_reads or isolated < isolation:
-        sources = '，短期来源为'+'、'.join(map(str,short)) if short else ''
+        sources = '，短期来源为'+'、'.join(map(turn_label,short)) if short else ''
         issue('MEM01', key, '每条记忆考点须对应可核验的回查或隔离要求'+sources,
               dict(短期来源=dict(cited),长期应有=long_reads,长期实有=retrieved,隔离应有=isolation,隔离实有=isolated,无效考点=invalid))
 
@@ -791,9 +812,10 @@ def run(bundle, rows, facts, semantic, valid, issue, issues, office_objects):
         if v4:
             check_perception(key, r, a, office_objects, reviews.get(key), issue)
             replies = r.get('回复质量考点')
-            for phrase in spoken_lines(r['对话文本']):
+            for phrase,exact in spoken_lines(r['对话文本']):
                 if '回复质量' not in r['考察维度'] or not strings(replies) or not any(
-                        normalize(phrase) in normalize(p) for p in replies):
+                        phrase in re.findall(_QUOTE,p) if exact else
+                        normalize(phrase) in normalize(p) or p.startswith('【意图满意度') for p in replies):
                     issue('SCO02', key, '指定口播须在回复质量中写明要核对的台词', phrase)
         try:
             levels[key]=difficulty(a,key=key,legacy=not v4)
@@ -901,11 +923,11 @@ def markdown(report):
            '', '| 项目 | 数量 | 通过 | 不通过 | 待确认 |','|---|---:|---:|---:|---:|']
     for title,v in audit['summary'].items():
         lines.append(f"| {title} | {v['total']} | {v['passed']} | {v['failed']} | {v['pending']} |")
-    lines+=['','实测待核实的记忆轮次：'+('、'.join(audit['runtime']) or '无'),'','### 工具清单与调用次数','']
+    lines+=['','实测待核实的记忆轮次：'+('、'.join(map(turn_label,audit['runtime'])) or '无'),'','### 工具清单与调用次数','']
     for group,names in audit['entries'].items():
         for name in names:
             t=audit['tool_counts'][name]
-            lines.append(f"- {group} / {name} × {t['calls']}　参数 {dict(t['parameters'])}　位置 {', '.join(t['turns'])}")
+            lines.append(f"- {group} / {name} × {t['calls']}　参数 {dict(t['parameters'])}　位置 {', '.join(map(turn_label,t['turns']))}")
     lines+=['','语音入口未覆盖：'+('、'.join(audit['missing_tools']) or '无'),'','### 分布（仅统计，不设默认配额）','']
     for dim,v in audit['diversity'].items():
         lines.append(f'- {dim}　'+', '.join(f'{k} × {n}' for k,n in v.items()))
@@ -913,16 +935,16 @@ def markdown(report):
         lines+=['','### 考点分工','',
                 '| 轮次 | 逐项核对 | 现场人工核对 |','|---|---|---|']
         for key,plan in audit['scoring_plan'].items():
-            lines.append('| '+key+' | '+('、'.join(plan['judge']) or 'N/A')+' | '+'、'.join(plan['manual'])+' |')
+            lines.append('| '+turn_label(key)+' | '+('、'.join(plan['judge']) or 'N/A')+' | '+'、'.join(plan['manual'])+' |')
     if audit.get('review_prompts'):
         lines+=['','### 代理复核提示（非判错或现场填写项）','']
         for p in audit['review_prompts']:
-            lines.append(f"- {p['turn']} {p['dimension']} #{p['index']}　{p['question']}")
+            lines.append(f"- {turn_label(p['turn'])} {p['dimension']} #{p['index']}　{p['question']}")
     lines+=['','### 难度依据','']
     for key,v in audit['difficulty'].items():
-        lines.append(f"- {key}　{v['expected']}　{v['total']}项　"+'、'.join(f'{k} × {n}' for k,n in v['parts'].items() if n))
+        lines.append(f"- {turn_label(key)}　{v['expected']}　{v['total']}项　"+'、'.join(f'{k} × {n}' for k,n in v['parts'].items() if n))
     lines+=['','### 记忆来源与回查','']
     for m in audit['memory']:
-        lines.append(f"- {m['turn']}　{m['owner']} / {m['fact']}　{m['kind']}　最近来源 {m['latest'] or '无'}"+
+        lines.append(f"- {turn_label(m['turn'])}　{m['owner']} / {m['fact']}　{m['kind']}　最近来源 {turn_label(m['latest']) if m['latest'] else '无'}"+
                      (f"　间隔 {m['gap']}，要求 {m['required']}" if 'gap' in m else ''))
     return lines

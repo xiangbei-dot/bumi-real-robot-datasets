@@ -88,7 +88,7 @@
 
 **一级场景按本轮用户目标选择。** 保留知识与学习、闲聊与陪伴、玩乐与互动、行动与办事四类。四类都能测记忆。例如，按平时的音量调整设备归入行动与办事，检索偏好评记忆管理，调节和读回评工具调用。仅自然接话不额外计入记忆管理。
 
-**只在回复质量中标核心。** 身体动作同时写工具请求和可逐项观察的动作。详见[考点设计](skills/bumi-real-robot-datasets/references/judge-rules.md)。
+**只在回复质量中标核心。** 每个回复考点都用正反例和边界例单独盲检。 身体动作同时写工具请求和可逐项观察的动作。详见[考点设计](skills/bumi-real-robot-datasets/references/judge-rules.md)。
 
 本工具检查数据设计。它不会执行机器人动作、写入记忆库或替平台评分。内部 [bundle 格式](skills/bumi-real-robot-datasets/references/bundle-format.md) 用于检查和追溯。需要同步飞书或导入平台时，请明确指定目标并核对导入格式。
 
@@ -154,7 +154,7 @@ python -m unittest discover -s tests -p "test_observation.py" -v
 扩展时按下面的顺序操作。
 
 1. **先写反例。** 在 [test_observation.py](tests/test_observation.py) 增加此前漏检的合成输入，再加一条应放行的相近表达。先运行单文件测试，确认失败原因符合预期。
-2. **决定由谁判断。** 证据充分的错误放在 `quality.py` 的 `check_points`，通过 `issue` 返回规则编号、轮次与原文。依赖现场条件的候选放在 `review_prompts`，供 Codex 复核。自然度等语义问题写进检查指引。
+2. **决定由谁判断。** 回复独立性检查在 `reply_checks.py`，通用考点检查在 `quality.py` 的 `check_points`，通过 `issue` 返回规则编号、轮次与原文。依赖现场条件的候选放在 `review_prompts`，供 Codex 复核。自然度等语义问题写进检查指引。
 3. **同步生成和检查。** 先看现有规则能否补强。新增通用经验时分配唯一的 `LR` 编号，填写适用范围、生成要求、检查判据、脱敏来源和合成正反例。仅本批有效的身份、设备和比例留在本批配置中。
 4. **复跑测试。** 确认错误会被挡住、边界情况有提示、合法输入仍能通过，再跑完整测试。检查结果能否定位到具体轮次和考点。
 
@@ -168,14 +168,14 @@ python skills/bumi-real-robot-datasets/scripts/review_loop.py check --run-dir ru
 python skills/bumi-real-robot-datasets/scripts/review_loop.py status --run-dir runs/batch-a
 ```
 
-第一次 `check` 可能返回退出码 `2`。先读 `runs/batch-a/check-report.md`。若有 `SEM01`，请让 Codex 根据 `semantic-template.json` 逐轮复核原文、考点、依赖和历史候选，保存为 `semantic-review.json`。不要把模板批量改成通过。
+第一次 `check` 可能返回退出码 `2`。先读 `runs/batch-a/check-report.md`。若有 `SEM01`，请让 Codex 根据 `semantic-template.json` 逐轮复核原文、考点、依赖和历史候选，保存为 `semantic-review.json`。有回复考点时按[盲检流程](skills/bumi-real-robot-datasets/references/review-workflow.md)运行 `blind` 并逐项复核，修订后重检。
 
 | 当前状态 | 下一步 |
 | --- | --- |
 | `checking` | 修正阻断项，完成当前版本的语义复核，再用 `sample` 抽样。 |
 | `awaiting_review` | 用 `serve` 打开当前批次。服务仅监听本机，正式提交后退出。 |
 | `needs_revision` | 逐条记录失败原因、影响范围和规则编号，使用 `revise` 提交修订，重新全检。 |
-| `completed` | 查看 `final-report.md` 和实际覆盖范围，保留原始记录。 |
+| `completed` | 查看 `dataset.json` 和 `final-report.md` 中的实际覆盖范围，保留原始记录。 |
 
 ```sh
 python skills/bumi-real-robot-datasets/scripts/review_loop.py sample --run-dir runs/batch-a --semantic-review runs/batch-a/semantic-review.json

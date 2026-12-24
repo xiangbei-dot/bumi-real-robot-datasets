@@ -31,7 +31,7 @@ class Authoring(unittest.TestCase):
                 select(b, dim, point)
                 self.blocked(b, 'SCO04')
         b = data()
-        select(b, '回复质量', '【意图满意度·核心】回答主要问题。')
+        select(b, '回复质量', '【意图满意度·核心】报出本句的测试序号。')
         self.assertFalse(check(b)['blocking'])
 
     def test_manual_action_points_numbered_in_review(self):
